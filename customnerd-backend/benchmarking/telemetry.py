@@ -322,6 +322,25 @@ def record_llm_call(
         return
 
 
+def get_request_usage(request_id: Optional[str]) -> Optional[Dict[str, int]]:
+    """Read-only running totals for an active request (None if not tracked).
+
+    Used by the agentic controller for budget caps; does not change state.
+    """
+    if not request_id:
+        return None
+    with _LOCK:
+        state = _REQUESTS.get(request_id)
+        if state is None:
+            return None
+        return {
+            "llm_calls": len(state.get("llm_calls", [])),
+            "input_tokens": int(state.get("input_tokens", 0)),
+            "output_tokens": int(state.get("output_tokens", 0)),
+            "total_tokens": int(state.get("total_tokens", 0)),
+        }
+
+
 def finalize_request(request_id: str) -> Dict[str, Any]:
     with _LOCK:
         state = _REQUESTS.get(request_id)

@@ -35,6 +35,10 @@ from benchmarking.telemetry import (
     set_retrieval_mode,
 )
 
+import sys
+from agentic import resolve_agent_mode, run_agentic_query
+from agentic.errors import describe_pipeline_error, failing_stage_from_traceback
+
 #Sim search
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
@@ -408,10 +412,26 @@ async def sse(session_id: str = Query(default=None)):
 _SSE_IDLE_TIMEOUT_RAW = int(os.environ.get("SSE_IDLE_TIMEOUT_SECONDS", "180"))
 SSE_IDLE_TIMEOUT_SECONDS = max(1, _SSE_IDLE_TIMEOUT_RAW)
 
+# Sessions whose SSE client went away before a terminal event (the agentic
+# controller checks this between steps and stops early).
+_disconnected_sessions: set = set()
+# Queue item key for a terminal error (see _send_terminal_error).
+_TERMINAL_ERROR_KEY = "__terminal_error__"
+
+
+def is_session_disconnected(session_id: str) -> bool:
+    return session_id in _disconnected_sessions
+
+
 async def event_generator(session_id: str):
-    queue = asyncio.Queue()
-    update_queues[session_id] = queue
+    # Reuse the queue the POST created: replacing it dropped every update sent
+    # before the client connected (including an early error).
+    queue = update_queues.get(session_id)
+    if queue is None:
+        queue = asyncio.Queue()
+        update_queues[session_id] = queue
     idle_keepalives = 0
+    terminal = False
     try:
         while True:
             try:
@@ -428,13 +448,25 @@ async def event_generator(session_id: str):
                 )
                 yield {"comment": "keepalive"}
                 continue
+            if isinstance(data, dict) and _TERMINAL_ERROR_KEY in data:
+                # Terminal failure: emit {"error": {...}} and close the stream.
+                terminal = True
+                yield {"event": "message", "data": json.dumps({"error": data[_TERMINAL_ERROR_KEY]})}
+                break
             if isinstance(data, dict) and "final_output" in data:
+                terminal = True
                 yield {"event": "message", "data": json.dumps(data)}
                 break
             else:
                 yield {"event": "message", "data": json.dumps({"update": data})}
+                if isinstance(data, dict) and "end_output" in data:
+                    # The answer is the last event of a run; close the stream.
+                    terminal = True
+                    break
     finally:
         update_queues.pop(session_id, None)
+        if not terminal:
+            _disconnected_sessions.add(session_id)
 
 # Define the request model
 class DetailedCombinedQueryRequest(BaseModel):
@@ -457,6 +489,7 @@ async def process_detailed_combined_query(
     search_pdf: bool = Form(...),
     question_id: Optional[str] = Form(None),
     benchmark_mode: bool = Form(False),
+    agent_mode: Optional[str] = Form(None),  # off | linear | rule; overrides AGENT_MODE env
     files: List[UploadFile] = File(None)  # Handle files
 ):
     input_text = user_query
@@ -489,7 +522,7 @@ async def process_detailed_combined_query(
 
     # Add the processing task to background tasks
     background_tasks.add_task(
-        process_detailed_combined_logic,
+        run_detailed_combined_query,
         input_text,
         search_db,
         search_id,
@@ -499,9 +532,70 @@ async def process_detailed_combined_query(
         unique_id,
         question_id,
         benchmark_mode,
+        agent_mode,
     )
 
     return JSONResponse({"session_id": unique_id})
+
+
+def _send_terminal_error(unique_id: str, exc: BaseException, stage: Optional[str]) -> None:
+    payload = describe_pipeline_error(exc, stage=stage, session_id=unique_id)
+    try:
+        sync_send_update(unique_id, f"ERROR: {payload['message']}", timeout=10)
+        sync_send_update(unique_id, {_TERMINAL_ERROR_KEY: payload}, timeout=10)
+    except Exception as send_err:
+        logging.error(f"Could not deliver error event for {unique_id}: {send_err}")
+
+
+def run_detailed_combined_query(
+    input_text,
+    search_db,
+    search_id,
+    id_list,
+    search_doc,
+    file_metadata_list: List[dict],
+    unique_id,
+    question_id: Optional[str] = None,
+    benchmark_mode: bool = False,
+    agent_mode: Optional[str] = None,
+):
+    """Background-task entry point.
+
+    AGENT_MODE=off (default) runs the original pipeline unchanged; linear/rule
+    run the agentic controller. Any exception ends the SSE stream with an
+    error event instead of leaving the client waiting on keepalives.
+    """
+    mode = resolve_agent_mode(agent_mode)
+    try:
+        if mode == "off":
+            return process_detailed_combined_logic(
+                input_text, search_db, search_id, id_list, search_doc,
+                file_metadata_list, unique_id, question_id, benchmark_mode,
+            )
+        return run_agentic_query(
+            host=sys.modules[__name__],
+            mode=mode,
+            input_text=input_text,
+            search_db=search_db,
+            search_id=search_id,
+            id_list=id_list,
+            search_doc=search_doc,
+            file_metadata_list=file_metadata_list,
+            unique_id=unique_id,
+            question_id=question_id,
+            benchmark_mode=benchmark_mode,
+        )
+    except Exception as exc:
+        logging.error(f"Pipeline failed for session {unique_id} (mode={mode}): {exc}", exc_info=True)
+        _send_terminal_error(unique_id, exc, getattr(exc, "stage", None) or failing_stage_from_traceback(exc))
+        try:
+            finalize_request(unique_id)  # drop any half-built telemetry state
+        except Exception:
+            pass
+        return None
+    finally:
+        clear_request_context(unique_id)
+        _disconnected_sessions.discard(unique_id)
 
 def process_detailed_combined_logic(
     input_text,

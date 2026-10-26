@@ -33,6 +33,10 @@ from benchmarking.telemetry import (
     lifecycle_scope,
     set_request_context,
     set_retrieval_mode,
+    RequestCancelled,
+    cancel_request,
+    release_request_cancellation,
+    watch_request_cancellation,
 )
 
 import sys
@@ -423,6 +427,24 @@ def is_session_disconnected(session_id: str) -> bool:
     return session_id in _disconnected_sessions
 
 
+# Empty / whitespace-only questions are rejected at the endpoint: no session,
+# no background task, no model call. Optional + manual check (instead of
+# Form(...)) so the answer does not depend on how the installed FastAPI version
+# treats an empty form field (newer releases turn "" into a 422).
+EMPTY_QUESTION_MESSAGE = "Please enter a question so I can search the literature for you."
+
+
+def _is_blank_question(question: Optional[str]) -> bool:
+    return not (question or "").strip()
+
+
+def _empty_question_response() -> JSONResponse:
+    return JSONResponse(status_code=400, content={"error": {
+        "type": "empty_question", "message": EMPTY_QUESTION_MESSAGE,
+        "stage": "validate", "session_id": None,
+    }})
+
+
 async def event_generator(session_id: str):
     # Reuse the queue the POST created: replacing it dropped every update sent
     # before the client connected (including an early error).
@@ -467,6 +489,8 @@ async def event_generator(session_id: str):
         update_queues.pop(session_id, None)
         if not terminal:
             _disconnected_sessions.add(session_id)
+            # Stop further model calls for this run (watched sessions only).
+            cancel_request(session_id)
 
 # Define the request model
 class DetailedCombinedQueryRequest(BaseModel):
@@ -482,7 +506,7 @@ class ArticleInput(BaseModel):
 @app.post("/process_detailed_combined_query")
 async def process_detailed_combined_query(
     background_tasks: BackgroundTasks,
-     user_query: str = Form(...),  # Use Form for form fields
+    user_query: Optional[str] = Form(None),  # validated below (empty -> 400)
     search_pubmed: bool = Form(...),
     search_pmid: bool = Form(...),
     pmids: Optional[str] = Form(None),  # Optional, sent as a string (which we'll parse)
@@ -492,6 +516,12 @@ async def process_detailed_combined_query(
     agent_mode: Optional[str] = Form(None),  # off | linear | rule; overrides AGENT_MODE env
     files: List[UploadFile] = File(None)  # Handle files
 ):
+    mode = resolve_agent_mode(agent_mode)
+    if mode != "off" and _is_blank_question(user_query):
+        return _empty_question_response()
+    if mode == "off" and user_query is None:
+        # Original flow: keep its "field required" contract for now.
+        raise HTTPException(status_code=422, detail="user_query is required")
     input_text = user_query
     search_db = search_pubmed
     search_id = search_pmid
@@ -503,6 +533,9 @@ async def process_detailed_combined_query(
     print(f"Session ID: {unique_id}")
     # Manually create the queue for this session ID
     update_queues[unique_id] = asyncio.Queue()
+    if mode != "off":
+        # From here on a client disconnect cancels the run's model calls.
+        watch_request_cancellation(unique_id)
 
     # Parse the ID list string back into a list if provided
     parsed_ids = json.loads(id_list) if id_list else []
@@ -532,7 +565,7 @@ async def process_detailed_combined_query(
         unique_id,
         question_id,
         benchmark_mode,
-        agent_mode,
+        mode,
     )
 
     return JSONResponse({"session_id": unique_id})
@@ -585,6 +618,14 @@ def run_detailed_combined_query(
             question_id=question_id,
             benchmark_mode=benchmark_mode,
         )
+    except RequestCancelled:
+        # The client left; nobody is listening for an error event.
+        logging.info(f"Session {unique_id} (mode={mode}) stopped: client disconnected")
+        try:
+            finalize_request(unique_id)
+        except Exception:
+            pass
+        return None
     except Exception as exc:
         logging.error(f"Pipeline failed for session {unique_id} (mode={mode}): {exc}", exc_info=True)
         _send_terminal_error(unique_id, exc, getattr(exc, "stage", None) or failing_stage_from_traceback(exc))
@@ -596,6 +637,7 @@ def run_detailed_combined_query(
     finally:
         clear_request_context(unique_id)
         _disconnected_sessions.discard(unique_id)
+        release_request_cancellation(unique_id)
 
 def process_detailed_combined_logic(
     input_text,

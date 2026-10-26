@@ -3,7 +3,7 @@ import os
 import time
 import logging
 from typing import Any, Dict, Optional
-from benchmarking.telemetry import record_llm_call
+from benchmarking.telemetry import record_llm_call, raise_if_request_cancelled
 
 import re as _re
 import threading as _threading
@@ -129,6 +129,8 @@ def _chat_completions_create(**kwargs):
     parameter. `never` strips sampling params up front; `always` sends them
     unchanged (and lets the 400 surface).
     """
+    # Client gone (see benchmarking.telemetry.cancel_request): stop before spending.
+    raise_if_request_cancelled()
     if client is None:
         raise ValueError("OpenAI client not initialized. Please check your OPENAI_API_KEY in the environment variables.")
     kwargs = dict(kwargs)
@@ -144,6 +146,7 @@ def _chat_completions_create(**kwargs):
         for p in known:
             kwargs.pop(p, None)
     for _ in range(len(_SAMPLING_PARAMS) + 1):
+        raise_if_request_cancelled()
         try:
             return client.chat.completions.create(**kwargs)
         except BadRequestError as exc:
@@ -154,6 +157,7 @@ def _chat_completions_create(**kwargs):
                 _UNSUPPORTED_PARAMS.setdefault(model, set()).add(param)
             logging.info(f"[openai] model {model!r} rejected {param!r}; retrying without it")
             kwargs.pop(param, None)
+    raise_if_request_cancelled()
     return client.chat.completions.create(**kwargs)
 
 
@@ -223,6 +227,7 @@ def _retryable_openai_call(*, messages, temperature=0.3, top_p=1.0,
         except (RateLimitError, APITimeoutError, APIConnectionError) as e:
             logging.warning(f"[OpenAI attempt {attempt+1}/{MAX_RETRIES}] {e}")
             time.sleep(BACKOFF_SECS * (2 ** attempt))
+            raise_if_request_cancelled()  # do not retry for a client that left
         except Exception as e:
             logging.exception(f"[OpenAI fatal] {e}")
             break

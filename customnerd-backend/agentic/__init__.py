@@ -22,7 +22,7 @@ def run_agentic_query(*, host, mode: str, input_text: str, search_db: bool, sear
                       id_list: List[str], search_doc: bool, file_metadata_list: List[dict],
                       unique_id: str, question_id: Optional[str] = None,
                       benchmark_mode: bool = False) -> Optional[Dict[str, Any]]:
-    from benchmarking.telemetry import get_request_usage
+    from benchmarking.telemetry import RequestCancelled, get_request_usage
 
     config = AgentConfig.from_env()
     # Telemetry always runs in agentic mode: the budget caps read it.
@@ -41,7 +41,9 @@ def run_agentic_query(*, host, mode: str, input_text: str, search_db: bool, sear
                             is_cancelled=lambda: host.is_session_disconnected(unique_id))
     try:
         controller.run(state)
-    except AgentCancelled:
+    except (AgentCancelled, RequestCancelled):
+        # AgentCancelled: disconnect seen between steps. RequestCancelled: seen
+        # by the model-call guard inside a step (stops queued parallel calls).
         telemetry = host.finalize_request(unique_id)
         logging.info(f"[agentic] session {unique_id} cancelled after {state.steps} steps, "
                      f"{len(telemetry.get('llm_calls', []))} LLM calls")

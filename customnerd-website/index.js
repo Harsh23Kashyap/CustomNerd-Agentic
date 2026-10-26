@@ -534,7 +534,15 @@ async function runGeneration(userQuery, uploadArticles, insertPMIDs, searchPubme
                 mode: 'cors'
             });
 
-            if (!response.ok) throw new Error(`HTTP error! status: ${response.status}`);
+            if (!response.ok) {
+                // e.g. 400 {error: {type: "empty_question", message}} for a blank question
+                let detail = '';
+                try {
+                    const body = await response.json();
+                    detail = (body && body.error && body.error.message) || '';
+                } catch (_) { /* not JSON */ }
+                throw new Error(detail || `HTTP error! status: ${response.status}`);
+            }
 
             const data = await response.json();
             const sessionId = data.session_id;

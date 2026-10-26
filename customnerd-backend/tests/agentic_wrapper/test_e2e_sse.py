@@ -254,11 +254,46 @@ def test_timeout_during_query_generation_falls_back_in_rule_mode(env):
 
 
 # =============================================================== odd questions
-@pytest.mark.parametrize("q", ["", "   ", "???", "🤔", "x" * 5000])
+@pytest.mark.parametrize("q", ["???", "🤔", "x" * 5000])
 def test_odd_questions_rule_answers_politely_without_llm(env, q):
     res = ask(env["base"], q, agent_mode="rule")
     assert res["final"] and res["final"]["agent"]["stop_reason"] == "rejected_input"
     assert env["fake"].count() == 0
+
+
+def post_raw(base, data):
+    return requests.post(f"{base}/process_detailed_combined_query", data=data, timeout=10)
+
+
+BASE_FORM = {"search_pubmed": "true", "search_pmid": "false", "pmids": "[]", "search_pdf": "false",
+             "benchmark_mode": "true"}
+
+
+@pytest.mark.parametrize("mode", ["rule", "linear"])
+@pytest.mark.parametrize("q", ["", "   ", "\t\n  \r\n", "\u00a0\u2003"])
+def test_empty_question_rejected_early_without_spend(env, mode, q):
+    main = env["main"]
+    before = set(main.update_queues)
+    r = post_raw(env["base"], {**BASE_FORM, "user_query": q, "agent_mode": mode})
+    assert r.status_code == 400
+    err = r.json()["error"]
+    assert err["type"] == "empty_question" and err["message"] == main.EMPTY_QUESTION_MESSAGE
+    assert "session_id" not in r.json()
+    time.sleep(0.3)
+    assert env["fake"].count() == 0, "an empty question must not reach the model"
+    assert set(main.update_queues) == before, "no session should be created"
+
+
+@pytest.mark.parametrize("mode", ["rule", "linear"])
+def test_missing_question_field_rejected_early_in_agent_modes(env, mode):
+    r = post_raw(env["base"], {**BASE_FORM, "agent_mode": mode})
+    assert r.status_code == 400 and r.json()["error"]["type"] == "empty_question"
+    assert env["fake"].count() == 0
+
+
+def test_question_with_surrounding_whitespace_still_runs(env):
+    res = ask(env["base"], "   Does folic acid improve memory? zq9  \n", agent_mode="rule")
+    assert res["final"]["agent"]["stop_reason"] == "answered" and "zq9" in res["final"]["end_output"]
 
 
 def test_missing_question_field_rejected_by_form_validation(env):
@@ -269,7 +304,7 @@ def test_missing_question_field_rejected_by_form_validation(env):
 
 def test_update_sent_before_sse_connects_is_not_lost(env):
     # The rejected-input answer is sent almost immediately; connect late.
-    res = ask(env["base"], "   ", agent_mode="rule", connect_delay=1.0, timeout=15)
+    res = ask(env["base"], "???", agent_mode="rule", connect_delay=1.0, timeout=15)
     assert res["final"] is not None
 
 
@@ -339,6 +374,35 @@ def test_client_disconnect_stops_controller(env):
     time.sleep(5)  # relevance batch (16 x 1 s over 8 threads) finishes; controller checks before answering
     assert env["fake"].count("final") == 0, "controller kept going after the client left"
     assert sid not in main.update_queues and sid not in main._disconnected_sessions
+
+
+def _wait_run_finished(main, sid, timeout=40.0):
+    """The background task discards the session from both registries when it ends."""
+    from benchmarking import telemetry
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        with telemetry._CANCEL_LOCK:
+            watched = sid in telemetry._CANCEL_WATCHED
+        if not watched and sid not in main._disconnected_sessions:
+            return True
+        time.sleep(0.2)
+    return False
+
+
+def test_client_disconnect_stops_queued_model_calls_in_rule_mode(env):
+    # 24 relevance calls over 8 threads at 1 s each = 3 waves. The client leaves as the
+    # batch starts; only the calls already in flight may complete.
+    RETRIEVAL["articles"] = fixture_articles(24)
+    env["fake"].reset(relevance=("sleep", 1.0))
+    main = env["main"]
+    res = ask(env["base"], "Does folic acid improve memory?", agent_mode="rule", stop_after="Looking at each article")
+    sid = res["session_id"]
+    assert _wait_run_finished(main, sid), "run did not stop after the disconnect"
+    time.sleep(1.5)
+    k = llm_kinds(env["fake"])
+    assert k["final"] == 0
+    assert k["relevance"] <= 16, f"queued relevance calls kept going after the client left: {k}"
+    assert k["relevance"] < 24
 
 
 # =============================================================== concurrency

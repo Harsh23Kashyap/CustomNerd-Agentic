@@ -35,6 +35,7 @@ from benchmarking.telemetry import (
     set_retrieval_mode,
     RequestCancelled,
     cancel_request,
+    raise_if_request_cancelled,
     release_request_cancellation,
     watch_request_cancellation,
 )
@@ -517,11 +518,8 @@ async def process_detailed_combined_query(
     files: List[UploadFile] = File(None)  # Handle files
 ):
     mode = resolve_agent_mode(agent_mode)
-    if mode != "off" and _is_blank_question(user_query):
+    if _is_blank_question(user_query):  # every mode, original flow included
         return _empty_question_response()
-    if mode == "off" and user_query is None:
-        # Original flow: keep its "field required" contract for now.
-        raise HTTPException(status_code=422, detail="user_query is required")
     input_text = user_query
     search_db = search_pubmed
     search_id = search_pmid
@@ -533,9 +531,8 @@ async def process_detailed_combined_query(
     print(f"Session ID: {unique_id}")
     # Manually create the queue for this session ID
     update_queues[unique_id] = asyncio.Queue()
-    if mode != "off":
-        # From here on a client disconnect cancels the run's model calls.
-        watch_request_cancellation(unique_id)
+    # From here on a client disconnect cancels the run's model calls (all modes).
+    watch_request_cancellation(unique_id)
 
     # Parse the ID list string back into a list if provided
     parsed_ids = json.loads(id_list) if id_list else []
@@ -599,6 +596,9 @@ def run_detailed_combined_query(
     error event instead of leaving the client waiting on keepalives.
     """
     mode = resolve_agent_mode(agent_mode)
+    # The model-call guard reads the request id from this context, so set it
+    # even when the original flow runs without benchmark telemetry.
+    set_request_context(unique_id)
     try:
         if mode == "off":
             return process_detailed_combined_logic(
@@ -664,6 +664,7 @@ def process_detailed_combined_logic(
     id_articles = []
     retrieval_confidence = None
     if search_db:
+        raise_if_request_cancelled(unique_id)
         print("Searching Article Database...")
         sync_send_update(unique_id, "Generating Search Queries...")
         with lifecycle_scope("Query Generation", request_id=unique_id if benchmark_enabled else None):
@@ -707,6 +708,7 @@ def process_detailed_combined_logic(
     end_api = time.time()
 
     # One Retrieval scope covers DB + IDs + DB-organize + PDF + URL.
+    raise_if_request_cancelled(unique_id)
     with lifecycle_scope("Retrieval", request_id=unique_id if benchmark_enabled else None):
         if search_db:
             try:
@@ -791,6 +793,7 @@ def process_detailed_combined_logic(
         sync_send_update(unique_id, f"Collected {len(db_articles)} articles...")
 
         #Step 2.5: Process Database Articles
+        raise_if_request_cancelled(unique_id)
         if db_articles:
             # Create async wrapper for concurrent function with progress updates
             async def process_db_articles_with_progress():
@@ -800,7 +803,7 @@ def process_detailed_combined_logic(
                     concurrent_organize_database_articles,
                     db_articles,
                     input_text,
-                    unique_id if benchmark_enabled else None,
+                    unique_id,  # workers set it as context: telemetry + disconnect guard
                 )
 
                 # Progress messages to send during processing
@@ -829,23 +832,26 @@ def process_detailed_combined_logic(
 
 
         # Step 3: Process Documents (if enabled)¸
+        raise_if_request_cancelled(unique_id)
         doc_articles = []
         if search_doc:
             doc_articles = process_pdf_articles_parallel(file_metadata_list, unique_id)
             print("Document Articles Processed:", doc_articles)
 
         # Step 3.5: Process Reference Articles
+        raise_if_request_cancelled(unique_id)
         db_articles = process_articles_by_url(db_articles)
     
 
     # Step 4: Relevance Classification
+    raise_if_request_cancelled(unique_id)
     start_relevance_time = time.time()
     print("Classifying relevance of articles...")
     with lifecycle_scope("Reranking", request_id=unique_id if benchmark_enabled else None):
         relevant_items, irrelevant_items = concurrent_relevance_classification(
             db_articles,
             input_text,
-            unique_id if benchmark_enabled else None,
+            unique_id,  # workers set it as context: telemetry + disconnect guard
         )
     end_relevance_time = time.time()
     print(f"Classified {len(relevant_items)} relevant, {len(irrelevant_items)} irrelevant articles.")
@@ -861,6 +867,7 @@ def process_detailed_combined_logic(
         relevant_items.extend(doc_articles)
 
     # Step 6: Generate Final Response
+    raise_if_request_cancelled(unique_id)
     all_relevant_items = relevant_items
     # Write all relevant items to a file for debugging/inspection
     print(f"Synthesizing final response for {len(all_relevant_items)} articles...")
@@ -870,6 +877,7 @@ def process_detailed_combined_logic(
     with lifecycle_scope("Final Answer", request_id=unique_id if benchmark_enabled else None):
         final_result = generate_final_response(all_relevant_items, input_text, retrieval_confidence)
     sync_send_update(unique_id, "Generated final response...")
+    raise_if_request_cancelled(unique_id)
     print("Passing all relevant items to collect_referenced_articles...")
     with lifecycle_scope("Final Answer", request_id=unique_id if benchmark_enabled else None):
         citation_generation = print_referenced_articles(final_result, all_relevant_items)

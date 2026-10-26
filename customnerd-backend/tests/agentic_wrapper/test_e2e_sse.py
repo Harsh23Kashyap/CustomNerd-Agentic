@@ -269,12 +269,15 @@ BASE_FORM = {"search_pubmed": "true", "search_pmid": "false", "pmids": "[]", "se
              "benchmark_mode": "true"}
 
 
-@pytest.mark.parametrize("mode", ["rule", "linear"])
+@pytest.mark.parametrize("mode", [None, "off", "rule", "linear"])
 @pytest.mark.parametrize("q", ["", "   ", "\t\n  \r\n", "\u00a0\u2003"])
 def test_empty_question_rejected_early_without_spend(env, mode, q):
     main = env["main"]
     before = set(main.update_queues)
-    r = post_raw(env["base"], {**BASE_FORM, "user_query": q, "agent_mode": mode})
+    form = {**BASE_FORM, "user_query": q}
+    if mode is not None:
+        form["agent_mode"] = mode
+    r = post_raw(env["base"], form)
     assert r.status_code == 400
     err = r.json()["error"]
     assert err["type"] == "empty_question" and err["message"] == main.EMPTY_QUESTION_MESSAGE
@@ -284,8 +287,8 @@ def test_empty_question_rejected_early_without_spend(env, mode, q):
     assert set(main.update_queues) == before, "no session should be created"
 
 
-@pytest.mark.parametrize("mode", ["rule", "linear"])
-def test_missing_question_field_rejected_early_in_agent_modes(env, mode):
+@pytest.mark.parametrize("mode", ["off", "rule", "linear"])
+def test_missing_question_field_rejected_early_in_every_mode(env, mode):
     r = post_raw(env["base"], {**BASE_FORM, "agent_mode": mode})
     assert r.status_code == 400 and r.json()["error"]["type"] == "empty_question"
     assert env["fake"].count() == 0
@@ -296,10 +299,23 @@ def test_question_with_surrounding_whitespace_still_runs(env):
     assert res["final"]["agent"]["stop_reason"] == "answered" and "zq9" in res["final"]["end_output"]
 
 
-def test_missing_question_field_rejected_by_form_validation(env):
+def test_missing_question_field_default_mode_is_400_not_422(env):
     r = requests.post(f"{env['base']}/process_detailed_combined_query",
                       data={"search_pubmed": "true", "search_pmid": "false", "search_pdf": "false"}, timeout=10)
+    assert r.status_code == 400 and r.json()["error"]["type"] == "empty_question"
+    assert env["fake"].count() == 0
+
+
+def test_other_required_fields_still_validated(env):
+    r = requests.post(f"{env['base']}/process_detailed_combined_query",
+                      data={"user_query": "Does folic acid improve memory?"}, timeout=10)
     assert r.status_code == 422
+    assert env["fake"].count() == 0
+
+
+def test_original_flow_whitespace_padded_question_still_runs(env):
+    res = ask(env["base"], "  Does folic acid improve memory? zq8 ", agent_mode="off", timeout=LEGACY_TIMEOUT)
+    assert res["final"] and "zq8" in res["final"]["end_output"]
 
 
 def test_update_sent_before_sse_connects_is_not_lost(env):
@@ -403,6 +419,24 @@ def test_client_disconnect_stops_queued_model_calls_in_rule_mode(env):
     assert k["final"] == 0
     assert k["relevance"] <= 16, f"queued relevance calls kept going after the client left: {k}"
     assert k["relevance"] < 24
+
+
+@pytest.mark.parametrize("benchmark", [True, False])
+def test_client_disconnect_stops_original_flow(env, benchmark):
+    # Original flow: 16 articles -> 16 organize_extract calls over 8 threads at 1 s each,
+    # then relevance and the final answer. The client leaves once retrieval is done.
+    RETRIEVAL["articles"] = fixture_articles(16)
+    env["fake"].reset(organize_extract=("sleep", 1.0))
+    main = env["main"]
+    res = ask(env["base"], "Does folic acid improve memory?", agent_mode="off", benchmark=benchmark,
+              stop_after="Collected", timeout=LEGACY_TIMEOUT)
+    sid = res["session_id"]
+    # the original organize step waits out a 20 s progress sleep before it notices
+    assert _wait_run_finished(main, sid, timeout=60), "original flow did not stop after the disconnect"
+    time.sleep(1.0)
+    k = llm_kinds(env["fake"])
+    assert k["final"] == 0 and k["relevance"] == 0, k
+    assert k["organize_extract"] <= 8, f"queued organize calls kept going after the client left: {k}"
 
 
 # =============================================================== concurrency

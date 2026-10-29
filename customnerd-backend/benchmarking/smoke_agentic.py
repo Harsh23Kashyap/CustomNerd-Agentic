@@ -2,7 +2,9 @@
 
 This is the script behind the single-question numbers in the PR (folic acid
 and memory: original flow 262 s / 206 LLM calls / ~530k tokens vs rule mode
-81 s / 42 calls / ~42k tokens). It is a client only: it POSTs one question with
+81 s / 42 calls / ~42k tokens, on 26 Oct). Those runs predate the disconnect
+and empty-question fixes: they are pre-fix numbers until a fresh old-vs-new
+run replaces them. It is a client only: it POSTs one question with
 benchmark_mode=true and the given agent_mode to an already running backend,
 reads the SSE stream to the end, and writes the summary + every event to OUT.
 

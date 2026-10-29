@@ -10,6 +10,19 @@
 
 Choose the mode with the `agent_mode` form field (per request) or `AGENT_MODE` in the env. An invalid value means `off`.
 
+## Changes even with `AGENT_MODE=off`
+`off` runs the original steps and prompts, but this branch still changes how it behaves compared with `main`:
+
+- **Default model.** Every OpenAI call that hardcoded `gpt-4-turbo` now uses `OPENAI_CHAT_MODEL`, default `gpt-6.1-sol` (`openai_executions.py`). `section_match`, which used `gpt-3.5-turbo-0125`, now uses `OPENAI_SMALL_CHAT_MODEL`, which defaults to the chat model. Set `OPENAI_CHAT_MODEL=gpt-4-turbo` and `OPENAI_SMALL_CHAT_MODEL=gpt-3.5-turbo-0125` to get the old models back.
+- **Sampling params, timeout, retries.** With `OPENAI_SAMPLING_PARAMS=auto` (the default) a `temperature`/`top_p` a model rejects with a 400 is dropped and the call retried; on `main` the 400 surfaced. `OPENAI_TIMEOUT_SECONDS` / `OPENAI_MAX_RETRIES` set the client's timeout and SDK retries (unset: SDK defaults, as before).
+- **Blank question: HTTP 400.** An empty, whitespace-only or missing `user_query` gets 400 `empty_question` before any session is created. On `main` (pinned FastAPI) an empty string ran the pipeline and a missing field was a 422.
+- **The SSE stream reuses the POST's queue.** `event_generator` takes the queue `/process_detailed_combined_query` created instead of replacing it, so updates sent before the client connects (including an early error) are no longer lost.
+- **The SSE stream closes after the answer.** It ends after the update carrying `end_output`, or after a terminal error event. On `main` it stayed open sending keep-alives until the client left.
+- **Errors end the stream.** An exception in the original flow now sends `ERROR: <message>` and `{"error": {...}}` and closes the stream; on `main` the client was left waiting on keep-alives.
+- **The request context is always set.** `run_detailed_combined_query` calls `set_request_context(session_id)` for every run, and the organize and relevance workers always get the session id (on `main`, only with `benchmark_mode=true`). Telemetry is still recorded only for benchmark runs (`record_llm_call` ignores a request id that `begin_request` didn't start); the disconnect guard is what reads it.
+- **A client disconnect stops the run** (checkpoints before each stage plus the guard on every OpenAI call; see Client disconnect).
+- **Frontend.** `index.js` shows the server's error message when the POST is rejected, instead of `HTTP error! status: 400`.
+
 ## Integration points (code outside `agentic/` that changed)
 The wrapper is not purely additive. It hooks into the existing backend here:
 
@@ -72,6 +85,8 @@ The result has the usual fields plus `agent`: `{mode, stop_reason, steps, search
 ## Environment file
 `variables.env` is no longer tracked (it is gitignored). Copy `variables.env.example` to `variables.env` and fill in your keys, or let `setup.py` generate it. Pulling the untracking commit removes an unmodified tracked copy from an existing clone, so back up a local `variables.env` first.
 
+The presets' `saved_states/<Nerd>/variables.env` files are untracked the same way (they are gitignored). Each preset has a `variables.env.example` listing the keys it uses, with empty values and `LLM="OpenAI"`; copy it to `variables.env` in the same folder and fill it in. Load State skips a preset's `variables.env` when it is missing, so without that copy it leaves the backend's `variables.env` as it is.
+
 ## Dependencies
 Keep `requirements.txt` pinned; the tests run against those versions. With the newest FastAPI/Starlette (seen with FastAPI 0.162 / Starlette 1.10 / Pydantic 2.14) an empty required form field became a 422 before the endpoint ran. The endpoint now validates `user_query` itself, and the full suite passes on both the pinned stack and that newer one, but upgrade deliberately.
 
@@ -84,7 +99,9 @@ python benchmarking/smoke_agentic.py http://127.0.0.1:8000 rule "<question>" out
 python benchmarking/smoke_agentic.py http://127.0.0.1:8000 off  "<question>" out_off.json
 ```
 
-It makes real model and PubMed calls. When reporting numbers: both flows include the disconnect and empty-question fixes, and the comparison measures the wrapper's full policy (orchestration plus retries, including the single re-search).
+It makes real model and PubMed calls. A new run has the disconnect and empty-question fixes in both flows, and the comparison measures the wrapper's full policy (orchestration plus retries, including the single re-search).
+
+**Pre-fix numbers.** The single-question numbers in the PR (folic acid and memory: original flow 262 s / 206 LLM calls / ~530k tokens, rule mode 81 s / 42 calls / ~42k tokens, both on 26 Oct with `gpt-6.1-sol`) were measured **before** the disconnect and empty-question fixes in this branch. Quote them as pre-fix until a fresh old-vs-new run on the current branch replaces them.
 
 ## Tests
 `python -m pytest tests -q` (from `customnerd-backend/`):

@@ -1,4 +1,5 @@
 from openai import OpenAI, RateLimitError, APITimeoutError, APIConnectionError, OpenAIError
+import math
 import os
 import time
 import logging
@@ -78,7 +79,7 @@ def _positive_number_env(name: str, cast):
     except ValueError:
         _warn_once(f"{name}={raw!r}", f"{name}={raw!r} is not a number; using the SDK default")
         return None
-    if value < 0 or (cast is float and value == 0):
+    if (cast is float and not math.isfinite(value)) or value < 0 or (cast is float and value == 0):
         _warn_once(f"{name}={raw!r}", f"{name}={raw!r} is out of range; using the SDK default")
         return None
     return value

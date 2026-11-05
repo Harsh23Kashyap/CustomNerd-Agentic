@@ -489,9 +489,11 @@ async def event_generator(session_id: str):
     finally:
         update_queues.pop(session_id, None)
         if not terminal:
-            _disconnected_sessions.add(session_id)
             # Stop further model calls for this run (watched sessions only).
-            cancel_request(session_id)
+            # Only a watched session still has a run that will discard its id;
+            # an unwatched id (run already finished) would stay in the set.
+            if cancel_request(session_id):
+                _disconnected_sessions.add(session_id)
 
 # Define the request model
 class DetailedCombinedQueryRequest(BaseModel):

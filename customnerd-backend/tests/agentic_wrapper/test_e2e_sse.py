@@ -38,6 +38,12 @@ def fixture_articles(n=5, tag=""):
     return [pubmed_record(str(1000 + i), f"Folic acid and memory trial {i} {tag}", LONG) for i in range(n)]
 
 
+def _reset_sse_app_status():
+    from sse_starlette.sse import AppStatus
+    AppStatus.should_exit = False
+    AppStatus.should_exit_event = None
+
+
 @pytest.fixture(scope="module")
 def app_server():
     fake = FakeOpenAI()
@@ -60,6 +66,18 @@ def app_server():
     import helper_functions
     import openai_executions
 
+    # main reads SSE_IDLE_TIMEOUT_SECONDS once, at import. If another test file
+    # imported main first (under xdist that depends on how tests are split),
+    # the stream keeps the 180 s default, the original flow's 20 s progress
+    # sleep outlives ask()'s 5 s read timeout, and off-mode runs end with no
+    # answer. Pin the value the stream actually uses.
+    saved_idle = main.SSE_IDLE_TIMEOUT_SECONDS
+    main.SSE_IDLE_TIMEOUT_SECONDS = int(os.environ["SSE_IDLE_TIMEOUT_SECONDS"])
+    # sse-starlette keeps a process-wide "server is shutting down" flag. Once an
+    # earlier copy of this fixture stopped its uvicorn server, every new SSE
+    # response ends at once (ChunkedEncodingError). That happens whenever this
+    # module's tests are split by another file's tests in one worker.
+    _reset_sse_app_status()
     openai_executions.reinitialize_openai_client()
     main._reload_runtime_env = lambda backend_dir: None
     main.get_llm_client = helper_functions.get_llm_client = lambda: "openai"
@@ -95,6 +113,8 @@ def app_server():
     fake.close()
     for (mod, name), fn in originals.items():
         setattr(mod, name, fn)
+    main.SSE_IDLE_TIMEOUT_SECONDS = saved_idle
+    _reset_sse_app_status()
     os.chdir(saved_cwd)
     os.environ.clear()
     os.environ.update(saved_env)
@@ -140,8 +160,12 @@ def ask(base, question, *, agent_mode=None, benchmark=True, timeout=RULE_TIMEOUT
             except StopIteration:
                 out["closed"] = True
                 break
-            except (requests.exceptions.ConnectionError, requests.exceptions.ReadTimeout):
-                continue  # idle; loop re-checks the deadline
+            except (requests.exceptions.ConnectionError, requests.exceptions.ReadTimeout) as exc:
+                # A read timeout ends the iter_lines generator, so `continue`
+                # would only hit StopIteration and report a clean close with no
+                # answer. Fail loudly instead: the server sends a keepalive
+                # every SSE_IDLE_TIMEOUT_SECONDS, so 5 s of silence is a bug.
+                raise TimeoutError(f"SSE stream went silent for 5 s; got {len(out['events'])} events") from exc
             if not line or not line.startswith("data:"):
                 continue
             payload = json.loads(line[5:].strip())

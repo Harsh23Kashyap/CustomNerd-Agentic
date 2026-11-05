@@ -48,7 +48,7 @@ def _env_int(name: str, default: int, minimum: int, maximum: int) -> int:
         return default
     try:
         value = int(float(raw))
-    except ValueError:
+    except (ValueError, OverflowError):  # OverflowError: inf, -inf, 1e400
         _warn_once(f"{name}={raw!r}", f"{name}={raw!r} is not a number; using {default}")
         return default
     if value < minimum or value > maximum:

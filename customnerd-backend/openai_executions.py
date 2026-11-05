@@ -1,25 +1,171 @@
 from openai import OpenAI, RateLimitError, APITimeoutError, APIConnectionError, OpenAIError
+import math
 import os
 import time
 import logging
 from typing import Any, Dict, Optional
-from benchmarking.telemetry import record_llm_call
+from benchmarking.telemetry import record_llm_call, raise_if_request_cancelled
+
+import re as _re
+import threading as _threading
+
+try:  # BadRequestError exists in every openai>=1.0 release
+    from openai import BadRequestError
+except ImportError:  # pragma: no cover
+    BadRequestError = OpenAIError
+
+# --------------------------------------------------------------------------- #
+# Model + client configuration (env only; nothing hardcoded per call site).    #
+#   OPENAI_CHAT_MODEL        main chat model           (default gpt-6.1-sol)   #
+#   OPENAI_SMALL_CHAT_MODEL  cheap/aux model           (default = chat model)  #
+#   OPENAI_SAMPLING_PARAMS   auto | always | never     (default auto)          #
+#   OPENAI_TIMEOUT_SECONDS   per-request timeout       (default: SDK default)  #
+#   OPENAI_MAX_RETRIES       SDK-level retries         (default: SDK default)  #
+# Values are read at call time, so /update_env_config and /load_state apply    #
+# without a restart.                                                           #
+# --------------------------------------------------------------------------- #
+DEFAULT_OPENAI_CHAT_MODEL = "gpt-6.1-sol"
+_MODEL_ID_RE = _re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/\-]{0,127}$")
+_SAMPLING_PARAMS = ("temperature", "top_p", "presence_penalty", "frequency_penalty")
+_SAMPLING_MODES = ("auto", "always", "never")
+# model id -> sampling params the API rejected for that model (learned at runtime)
+_UNSUPPORTED_PARAMS: Dict[str, set] = {}
+_UNSUPPORTED_LOCK = _threading.Lock()
+_warned_env: set = set()
+
+
+def _warn_once(key: str, message: str) -> None:
+    if key not in _warned_env:
+        _warned_env.add(key)
+        logging.warning(message)
+
+
+def _clean_env(name: str) -> str:
+    return (os.getenv(name) or "").strip().strip('"').strip("'").strip()
+
+
+def _resolve_model_env(name: str, default: str) -> str:
+    raw = _clean_env(name)
+    if not raw:
+        return default
+    if not _MODEL_ID_RE.match(raw):
+        _warn_once(f"{name}={raw!r}", f"{name}={raw!r} is not a valid model id; using {default!r}")
+        return default
+    return raw
+
+
+def get_openai_chat_model() -> str:
+    return _resolve_model_env("OPENAI_CHAT_MODEL", DEFAULT_OPENAI_CHAT_MODEL)
+
+
+def get_openai_small_chat_model() -> str:
+    return _resolve_model_env("OPENAI_SMALL_CHAT_MODEL", get_openai_chat_model())
+
+
+def get_sampling_mode() -> str:
+    raw = _clean_env("OPENAI_SAMPLING_PARAMS").lower() or "auto"
+    if raw not in _SAMPLING_MODES:
+        _warn_once(f"OPENAI_SAMPLING_PARAMS={raw!r}", f"OPENAI_SAMPLING_PARAMS={raw!r} is invalid; using 'auto'")
+        return "auto"
+    return raw
+
+
+def _positive_number_env(name: str, cast):
+    raw = _clean_env(name)
+    if not raw:
+        return None
+    try:
+        value = cast(raw)
+    except ValueError:
+        _warn_once(f"{name}={raw!r}", f"{name}={raw!r} is not a number; using the SDK default")
+        return None
+    if (cast is float and not math.isfinite(value)) or value < 0 or (cast is float and value == 0):
+        _warn_once(f"{name}={raw!r}", f"{name}={raw!r} is out of range; using the SDK default")
+        return None
+    return value
+
+
+def _build_client(key: str):
+    kwargs: Dict[str, Any] = {"api_key": key}
+    timeout = _positive_number_env("OPENAI_TIMEOUT_SECONDS", float)
+    if timeout is not None:
+        kwargs["timeout"] = timeout
+    retries = _positive_number_env("OPENAI_MAX_RETRIES", int)
+    if retries is not None:
+        kwargs["max_retries"] = retries
+    return OpenAI(**kwargs)
+
 
 api_key = os.getenv('OPENAI_API_KEY')
 if not api_key:
     print("Warning: OPENAI_API_KEY not found in environment variables")
     client = None
 else:
-    client = OpenAI(api_key=api_key)
+    client = _build_client(api_key)
 
 MAX_RETRIES = 3            # network / rate-limit retries
 BACKOFF_SECS = 2           # exponential back-off base
 OPENAI_PROVIDER = "openai"
 
 
+def _rejected_sampling_param(exc: Exception) -> Optional[str]:
+    """Return the sampling param a 400 complains about, if that is the cause."""
+    body = getattr(exc, "body", None)
+    param = code = None
+    if isinstance(body, dict):
+        err = body.get("error") if isinstance(body.get("error"), dict) else body
+        param, code = err.get("param"), err.get("code")
+    if param in _SAMPLING_PARAMS and code in ("unsupported_value", "unsupported_parameter", None):
+        return param
+    return None
+
+
+def _chat_completions_create(**kwargs):
+    """Single choke point for chat completions.
+
+    Fills in the env model when the caller passes none, and copes with models
+    that only accept default sampling (e.g. gpt-6.1-sol rejects temperature
+    != 1 and any top_p != 1): in `auto` mode the rejected parameter is
+    dropped, remembered for that model, and the call is retried once per
+    parameter. `never` strips sampling params up front; `always` sends them
+    unchanged (and lets the 400 surface).
+    """
+    # Client gone (see benchmarking.telemetry.cancel_request): stop before spending.
+    raise_if_request_cancelled()
+    if client is None:
+        raise ValueError("OpenAI client not initialized. Please check your OPENAI_API_KEY in the environment variables.")
+    kwargs = dict(kwargs)
+    model = kwargs.get("model") or get_openai_chat_model()
+    kwargs["model"] = model
+    mode = get_sampling_mode()
+    if mode == "never":
+        for p in _SAMPLING_PARAMS:
+            kwargs.pop(p, None)
+    elif mode == "auto":
+        with _UNSUPPORTED_LOCK:
+            known = set(_UNSUPPORTED_PARAMS.get(model, ()))
+        for p in known:
+            kwargs.pop(p, None)
+    for _ in range(len(_SAMPLING_PARAMS) + 1):
+        raise_if_request_cancelled()
+        try:
+            return client.chat.completions.create(**kwargs)
+        except BadRequestError as exc:
+            param = _rejected_sampling_param(exc) if mode == "auto" else None
+            if not param or param not in kwargs:
+                raise
+            with _UNSUPPORTED_LOCK:
+                _UNSUPPORTED_PARAMS.setdefault(model, set()).add(param)
+            logging.info(f"[openai] model {model!r} rejected {param!r}; retrying without it")
+            kwargs.pop(param, None)
+    raise_if_request_cancelled()
+    return client.chat.completions.create(**kwargs)
+
+
 def _create_chat_completion(*, stage: str, **kwargs):
     """Create chat completion and record usage telemetry."""
-    response = client.chat.completions.create(**kwargs)
+    kwargs.setdefault("model", get_openai_chat_model())
+    response = _chat_completions_create(**kwargs)
     prompt_text = ""
     completion_text = ""
     try:
@@ -47,7 +193,7 @@ def reinitialize_openai_client():
         print("Warning: OPENAI_API_KEY not found in environment variables")
         client = None
     else:
-        client = OpenAI(api_key=api_key)
+        client = _build_client(api_key)
         print("OpenAI client reinitialized successfully")
 
 def _retryable_openai_call(*, messages, temperature=0.3, top_p=1.0,
@@ -60,10 +206,11 @@ def _retryable_openai_call(*, messages, temperature=0.3, top_p=1.0,
         logging.error("OpenAI client not initialized. Please check your OPENAI_API_KEY in the environment variables.")
         return ""
     
+    model = get_openai_chat_model()
     for attempt in range(MAX_RETRIES):
         try:
-            resp = client.chat.completions.create(
-                model="gpt-4-turbo",
+            resp = _chat_completions_create(
+                model=model,
                 messages=messages,
                 temperature=temperature,
                 top_p=top_p,
@@ -71,7 +218,7 @@ def _retryable_openai_call(*, messages, temperature=0.3, top_p=1.0,
             )
             record_llm_call(
                 provider=OPENAI_PROVIDER,
-                model="gpt-4-turbo",
+                model=model,
                 usage=getattr(resp, "usage", None),
                 stage="_retryable_openai_call",
                 prompt_text="\n".join((m.get("content") or "") for m in messages if isinstance(m, dict)),
@@ -81,6 +228,7 @@ def _retryable_openai_call(*, messages, temperature=0.3, top_p=1.0,
         except (RateLimitError, APITimeoutError, APIConnectionError) as e:
             logging.warning(f"[OpenAI attempt {attempt+1}/{MAX_RETRIES}] {e}")
             time.sleep(BACKOFF_SECS * (2 ** attempt))
+            raise_if_request_cancelled()  # do not retry for a client that left
         except Exception as e:
             logging.exception(f"[OpenAI fatal] {e}")
             break
@@ -95,7 +243,7 @@ def determine_question_validity_openai(query, DETERMINE_QUESTION_VALIDITY_PROMPT
     
     valid_question_response = _create_chat_completion(
         stage="determine_question_validity",
-        model="gpt-4-turbo",
+        model=get_openai_chat_model(),
         messages=[
             {"role": "system", "content": DETERMINE_QUESTION_VALIDITY_PROMPT},
             {"role": "user", "content": query},
@@ -116,7 +264,7 @@ def query_generation_openai(query, GENERAL_QUERY_PROMPT, QUERY_CONTENTION_PROMPT
     #### GENERAL QUERY
     general_query_response = _create_chat_completion(
         stage="query_generation_general",
-        model="gpt-4-turbo",
+        model=get_openai_chat_model(),
         messages=[
             {"role": "system", "content": GENERAL_QUERY_PROMPT},
             {"role": "user", "content": query},
@@ -131,7 +279,7 @@ def query_generation_openai(query, GENERAL_QUERY_PROMPT, QUERY_CONTENTION_PROMPT
         #### POINTS OF CONTENTION QUERIES
         poc_response = _create_chat_completion(
             stage="query_generation_contention",
-            model="gpt-4-turbo",
+            model=get_openai_chat_model(),
             messages=[
                 {"role": "system", "content": QUERY_CONTENTION_PROMPT},
                 {"role": "user", "content": query},
@@ -156,7 +304,7 @@ def get_article_type_openai(abstract, ARTICLE_TYPE_PROMPT):
     
     article_type_response = _create_chat_completion(
         stage="get_article_type",
-        model="gpt-4-turbo",
+        model=get_openai_chat_model(),
         messages=[
             {"role": "system", "content": ARTICLE_TYPE_PROMPT},
             {"role": "user", "content": f"Abstract: {abstract}"}
@@ -190,7 +338,7 @@ def generate_content_from_pdf_openai(pdf_text, content_type="abstract", publicat
     # Make OpenAI API call
     response = _create_chat_completion(
         stage=f"generate_content_from_pdf_{content_type}",
-        model="gpt-4-turbo",
+        model=get_openai_chat_model(),
         messages=[
             {"role": "system", "content": prompt},
             {"role": "user", "content": f"Paper: {pdf_text}"}
@@ -212,7 +360,7 @@ def section_match_openai(list_of_strings, RELEVANT_SECTIONS_PROMPT):
 
     relevant_sections_response = _create_chat_completion(
         stage="section_match",
-        model="gpt-3.5-turbo-0125",
+        model=get_openai_small_chat_model(),
         messages=[
             {
                 "role": "system",
@@ -246,7 +394,7 @@ def generate_final_response_openai(all_relevant_articles, query, FINAL_RESPONSE_
     # Generate response from OpenAI API
     output_response = _create_chat_completion(
         stage="generate_final_response",
-        model="gpt-4-turbo",
+        model=get_openai_chat_model(),
         messages=[
             {"role": "system", "content": FINAL_RESPONSE_PROMPT},
             {"role": "user", "content": human_prompt_response}
@@ -280,7 +428,7 @@ def generate_code_from_content_openai(article_content, type, system_prompt_funct
         
         response = _create_chat_completion(
             stage=f"generate_code_from_content_{type}",
-            model="gpt-4-turbo",
+            model=get_openai_chat_model(),
             messages=[
                 {
                     "role": "system",
@@ -387,7 +535,7 @@ Return ONLY the JSON described in the system instructions.
     # single-call self-revision approach; low temperature for repeatability
     response = _create_chat_completion(
         stage=f"generate_prompt_from_content_{prompt_type}",
-        model="gpt-4-turbo",
+        model=get_openai_chat_model(),
         messages=[
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_message},

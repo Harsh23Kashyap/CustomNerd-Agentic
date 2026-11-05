@@ -33,7 +33,16 @@ from benchmarking.telemetry import (
     lifecycle_scope,
     set_request_context,
     set_retrieval_mode,
+    RequestCancelled,
+    cancel_request,
+    raise_if_request_cancelled,
+    release_request_cancellation,
+    watch_request_cancellation,
 )
+
+import sys
+from agentic import resolve_agent_mode, run_agentic_query
+from agentic.errors import describe_pipeline_error, failing_stage_from_traceback
 
 #Sim search
 from sklearn.feature_extraction.text import TfidfVectorizer
@@ -408,10 +417,44 @@ async def sse(session_id: str = Query(default=None)):
 _SSE_IDLE_TIMEOUT_RAW = int(os.environ.get("SSE_IDLE_TIMEOUT_SECONDS", "180"))
 SSE_IDLE_TIMEOUT_SECONDS = max(1, _SSE_IDLE_TIMEOUT_RAW)
 
+# Sessions whose SSE client went away before a terminal event (the agentic
+# controller checks this between steps and stops early).
+_disconnected_sessions: set = set()
+# Queue item key for a terminal error (see _send_terminal_error).
+_TERMINAL_ERROR_KEY = "__terminal_error__"
+
+
+def is_session_disconnected(session_id: str) -> bool:
+    return session_id in _disconnected_sessions
+
+
+# Empty / whitespace-only questions are rejected at the endpoint: no session,
+# no background task, no model call. Optional + manual check (instead of
+# Form(...)) so the answer does not depend on how the installed FastAPI version
+# treats an empty form field (newer releases turn "" into a 422).
+EMPTY_QUESTION_MESSAGE = "Please enter a question so I can search the literature for you."
+
+
+def _is_blank_question(question: Optional[str]) -> bool:
+    return not (question or "").strip()
+
+
+def _empty_question_response() -> JSONResponse:
+    return JSONResponse(status_code=400, content={"error": {
+        "type": "empty_question", "message": EMPTY_QUESTION_MESSAGE,
+        "stage": "validate", "session_id": None,
+    }})
+
+
 async def event_generator(session_id: str):
-    queue = asyncio.Queue()
-    update_queues[session_id] = queue
+    # Reuse the queue the POST created: replacing it dropped every update sent
+    # before the client connected (including an early error).
+    queue = update_queues.get(session_id)
+    if queue is None:
+        queue = asyncio.Queue()
+        update_queues[session_id] = queue
     idle_keepalives = 0
+    terminal = False
     try:
         while True:
             try:
@@ -428,13 +471,29 @@ async def event_generator(session_id: str):
                 )
                 yield {"comment": "keepalive"}
                 continue
+            if isinstance(data, dict) and _TERMINAL_ERROR_KEY in data:
+                # Terminal failure: emit {"error": {...}} and close the stream.
+                terminal = True
+                yield {"event": "message", "data": json.dumps({"error": data[_TERMINAL_ERROR_KEY]})}
+                break
             if isinstance(data, dict) and "final_output" in data:
+                terminal = True
                 yield {"event": "message", "data": json.dumps(data)}
                 break
             else:
                 yield {"event": "message", "data": json.dumps({"update": data})}
+                if isinstance(data, dict) and "end_output" in data:
+                    # The answer is the last event of a run; close the stream.
+                    terminal = True
+                    break
     finally:
         update_queues.pop(session_id, None)
+        if not terminal:
+            # Stop further model calls for this run (watched sessions only).
+            # Only a watched session still has a run that will discard its id;
+            # an unwatched id (run already finished) would stay in the set.
+            if cancel_request(session_id):
+                _disconnected_sessions.add(session_id)
 
 # Define the request model
 class DetailedCombinedQueryRequest(BaseModel):
@@ -450,15 +509,19 @@ class ArticleInput(BaseModel):
 @app.post("/process_detailed_combined_query")
 async def process_detailed_combined_query(
     background_tasks: BackgroundTasks,
-     user_query: str = Form(...),  # Use Form for form fields
+    user_query: Optional[str] = Form(None),  # validated below (empty -> 400)
     search_pubmed: bool = Form(...),
     search_pmid: bool = Form(...),
     pmids: Optional[str] = Form(None),  # Optional, sent as a string (which we'll parse)
     search_pdf: bool = Form(...),
     question_id: Optional[str] = Form(None),
     benchmark_mode: bool = Form(False),
+    agent_mode: Optional[str] = Form(None),  # off | linear | rule; overrides AGENT_MODE env
     files: List[UploadFile] = File(None)  # Handle files
 ):
+    mode = resolve_agent_mode(agent_mode)
+    if _is_blank_question(user_query):  # every mode, original flow included
+        return _empty_question_response()
     input_text = user_query
     search_db = search_pubmed
     search_id = search_pmid
@@ -470,6 +533,8 @@ async def process_detailed_combined_query(
     print(f"Session ID: {unique_id}")
     # Manually create the queue for this session ID
     update_queues[unique_id] = asyncio.Queue()
+    # From here on a client disconnect cancels the run's model calls (all modes).
+    watch_request_cancellation(unique_id)
 
     # Parse the ID list string back into a list if provided
     parsed_ids = json.loads(id_list) if id_list else []
@@ -489,7 +554,7 @@ async def process_detailed_combined_query(
 
     # Add the processing task to background tasks
     background_tasks.add_task(
-        process_detailed_combined_logic,
+        run_detailed_combined_query,
         input_text,
         search_db,
         search_id,
@@ -499,9 +564,82 @@ async def process_detailed_combined_query(
         unique_id,
         question_id,
         benchmark_mode,
+        mode,
     )
 
     return JSONResponse({"session_id": unique_id})
+
+
+def _send_terminal_error(unique_id: str, exc: BaseException, stage: Optional[str]) -> None:
+    payload = describe_pipeline_error(exc, stage=stage, session_id=unique_id)
+    try:
+        sync_send_update(unique_id, f"ERROR: {payload['message']}", timeout=10)
+        sync_send_update(unique_id, {_TERMINAL_ERROR_KEY: payload}, timeout=10)
+    except Exception as send_err:
+        logging.error(f"Could not deliver error event for {unique_id}: {send_err}")
+
+
+def run_detailed_combined_query(
+    input_text,
+    search_db,
+    search_id,
+    id_list,
+    search_doc,
+    file_metadata_list: List[dict],
+    unique_id,
+    question_id: Optional[str] = None,
+    benchmark_mode: bool = False,
+    agent_mode: Optional[str] = None,
+):
+    """Background-task entry point.
+
+    AGENT_MODE=off (default) runs the original pipeline unchanged; linear/rule
+    run the agentic controller. Any exception ends the SSE stream with an
+    error event instead of leaving the client waiting on keepalives.
+    """
+    mode = resolve_agent_mode(agent_mode)
+    # The model-call guard reads the request id from this context, so set it
+    # even when the original flow runs without benchmark telemetry.
+    set_request_context(unique_id)
+    try:
+        if mode == "off":
+            return process_detailed_combined_logic(
+                input_text, search_db, search_id, id_list, search_doc,
+                file_metadata_list, unique_id, question_id, benchmark_mode,
+            )
+        return run_agentic_query(
+            host=sys.modules[__name__],
+            mode=mode,
+            input_text=input_text,
+            search_db=search_db,
+            search_id=search_id,
+            id_list=id_list,
+            search_doc=search_doc,
+            file_metadata_list=file_metadata_list,
+            unique_id=unique_id,
+            question_id=question_id,
+            benchmark_mode=benchmark_mode,
+        )
+    except RequestCancelled:
+        # The client left; nobody is listening for an error event.
+        logging.info(f"Session {unique_id} (mode={mode}) stopped: client disconnected")
+        try:
+            finalize_request(unique_id)
+        except Exception:
+            pass
+        return None
+    except Exception as exc:
+        logging.error(f"Pipeline failed for session {unique_id} (mode={mode}): {exc}", exc_info=True)
+        _send_terminal_error(unique_id, exc, getattr(exc, "stage", None) or failing_stage_from_traceback(exc))
+        try:
+            finalize_request(unique_id)  # drop any half-built telemetry state
+        except Exception:
+            pass
+        return None
+    finally:
+        clear_request_context(unique_id)
+        _disconnected_sessions.discard(unique_id)
+        release_request_cancellation(unique_id)
 
 def process_detailed_combined_logic(
     input_text,
@@ -528,6 +666,7 @@ def process_detailed_combined_logic(
     id_articles = []
     retrieval_confidence = None
     if search_db:
+        raise_if_request_cancelled(unique_id)
         print("Searching Article Database...")
         sync_send_update(unique_id, "Generating Search Queries...")
         with lifecycle_scope("Query Generation", request_id=unique_id if benchmark_enabled else None):
@@ -571,6 +710,7 @@ def process_detailed_combined_logic(
     end_api = time.time()
 
     # One Retrieval scope covers DB + IDs + DB-organize + PDF + URL.
+    raise_if_request_cancelled(unique_id)
     with lifecycle_scope("Retrieval", request_id=unique_id if benchmark_enabled else None):
         if search_db:
             try:
@@ -655,6 +795,7 @@ def process_detailed_combined_logic(
         sync_send_update(unique_id, f"Collected {len(db_articles)} articles...")
 
         #Step 2.5: Process Database Articles
+        raise_if_request_cancelled(unique_id)
         if db_articles:
             # Create async wrapper for concurrent function with progress updates
             async def process_db_articles_with_progress():
@@ -664,7 +805,7 @@ def process_detailed_combined_logic(
                     concurrent_organize_database_articles,
                     db_articles,
                     input_text,
-                    unique_id if benchmark_enabled else None,
+                    unique_id,  # workers set it as context: telemetry + disconnect guard
                 )
 
                 # Progress messages to send during processing
@@ -693,23 +834,26 @@ def process_detailed_combined_logic(
 
 
         # Step 3: Process Documents (if enabled)¸
+        raise_if_request_cancelled(unique_id)
         doc_articles = []
         if search_doc:
             doc_articles = process_pdf_articles_parallel(file_metadata_list, unique_id)
             print("Document Articles Processed:", doc_articles)
 
         # Step 3.5: Process Reference Articles
+        raise_if_request_cancelled(unique_id)
         db_articles = process_articles_by_url(db_articles)
     
 
     # Step 4: Relevance Classification
+    raise_if_request_cancelled(unique_id)
     start_relevance_time = time.time()
     print("Classifying relevance of articles...")
     with lifecycle_scope("Reranking", request_id=unique_id if benchmark_enabled else None):
         relevant_items, irrelevant_items = concurrent_relevance_classification(
             db_articles,
             input_text,
-            unique_id if benchmark_enabled else None,
+            unique_id,  # workers set it as context: telemetry + disconnect guard
         )
     end_relevance_time = time.time()
     print(f"Classified {len(relevant_items)} relevant, {len(irrelevant_items)} irrelevant articles.")
@@ -725,6 +869,7 @@ def process_detailed_combined_logic(
         relevant_items.extend(doc_articles)
 
     # Step 6: Generate Final Response
+    raise_if_request_cancelled(unique_id)
     all_relevant_items = relevant_items
     # Write all relevant items to a file for debugging/inspection
     print(f"Synthesizing final response for {len(all_relevant_items)} articles...")
@@ -734,6 +879,7 @@ def process_detailed_combined_logic(
     with lifecycle_scope("Final Answer", request_id=unique_id if benchmark_enabled else None):
         final_result = generate_final_response(all_relevant_items, input_text, retrieval_confidence)
     sync_send_update(unique_id, "Generated final response...")
+    raise_if_request_cancelled(unique_id)
     print("Passing all relevant items to collect_referenced_articles...")
     with lifecycle_scope("Final Answer", request_id=unique_id if benchmark_enabled else None):
         citation_generation = print_referenced_articles(final_result, all_relevant_items)

@@ -1,9 +1,15 @@
+# Keep these pinned. The test suite (tests/agentic_wrapper) is run against
+# exactly these versions. Known sensitivity: newer FastAPI releases (seen with
+# FastAPI 0.162 / Starlette 1.10 / Pydantic 2.14) turn an empty required form
+# field into a 422 before the endpoint runs. The endpoint now declares
+# user_query optional and validates it itself, so the suite passes on both the
+# pinned stack and that newer one, but upgrade deliberately and rerun the tests.
 aiohttp==3.9.4
 aiosignal==1.3.1
-anthropic>=0.39.0
+anthropic==0.39.0
 annotated-types==0.6.0
 antlr4-python3-runtime==4.9.3
-anyio==4.3.0
+anyio==4.7.0
 asgiref==3.8.1
 async-timeout==4.0.3
 attrs==23.2.0
@@ -50,7 +56,7 @@ fonttools==4.51.0
 frozenlist==1.4.1
 fsspec==2024.3.1
 google-auth==2.29.0
-google-genai
+google-genai==1.2.0
 googleapis-common-protos==1.63.0
 gprofiler-official==1.0.0
 greenlet==3.0.3
@@ -102,7 +108,7 @@ mypy-extensions==1.0.0
 mysql-connector-python==8.3.0
 networkx==3.2.1
 nltk==3.8.1
-numpy==2.2.3
+numpy==1.26.4
 oauthlib==3.2.2
 olefile==0.47
 omegaconf==2.3.0
@@ -136,7 +142,7 @@ pooch==1.8.1
 portalocker==2.8.2
 posthog==3.5.0
 protobuf==4.25.3
-pulsar-client==3.6.0
+pulsar-client==3.6.1
 pyasn1==0.6.0
 pyasn1_modules==0.4.0
 pycocotools==2.0.7
@@ -179,11 +185,13 @@ six==1.17.0
 sniffio==1.3.1
 soupsieve==2.6
 SQLAlchemy==2.0.29
+# eutils (via metapub) imports pkg_resources, removed from newer setuptools
+setuptools==69.5.1
 sse-starlette==2.2.1
 starlette==0.46.0
 sympy==1.12
 tabulate==0.9.0
-tenacity==9.0.0
+tenacity==8.2.3
 threadpoolctl==3.5.0
 tiktoken==0.8.0
 timm==0.9.16
@@ -208,7 +216,7 @@ uvicorn==0.29.0
 virtualenv==20.25.1
 watchfiles
 websocket-client==1.7.0
-websockets==12.0
+websockets==14.2
 wrapt==1.16.0
 xlrd==2.0.1
 XlsxWriter==3.2.0

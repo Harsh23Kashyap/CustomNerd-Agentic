@@ -322,6 +322,25 @@ def record_llm_call(
         return
 
 
+def get_request_usage(request_id: Optional[str]) -> Optional[Dict[str, int]]:
+    """Read-only running totals for an active request (None if not tracked).
+
+    Used by the agentic controller for budget caps; does not change state.
+    """
+    if not request_id:
+        return None
+    with _LOCK:
+        state = _REQUESTS.get(request_id)
+        if state is None:
+            return None
+        return {
+            "llm_calls": len(state.get("llm_calls", [])),
+            "input_tokens": int(state.get("input_tokens", 0)),
+            "output_tokens": int(state.get("output_tokens", 0)),
+            "total_tokens": int(state.get("total_tokens", 0)),
+        }
+
+
 def finalize_request(request_id: str) -> Dict[str, Any]:
     with _LOCK:
         state = _REQUESTS.get(request_id)
@@ -356,3 +375,70 @@ def finalize_request(request_id: str) -> Dict[str, Any]:
         _REQUESTS.pop(request_id, None)
     clear_request_context(request_id)
     return finalized
+
+
+# --------------------------------------------------------------------------- #
+# Request cancellation (client disconnect).                                   #
+# A request is "watched" from the moment its POST is accepted. When its SSE    #
+# client goes away before a terminal event, main.py calls cancel_request();   #
+# every later model call made under that request id raises RequestCancelled   #
+# instead of reaching the provider. Calls already in flight finish.           #
+# --------------------------------------------------------------------------- #
+class RequestCancelled(BaseException):
+    """The client for this request disconnected; stop spending on it.
+
+    A BaseException (like KeyboardInterrupt) on purpose: the pipeline wraps
+    per-article model calls in broad ``except Exception`` handlers that would
+    otherwise swallow it and move on to the next paid call.
+    """
+
+    def __init__(self, request_id: Optional[str] = None):
+        super().__init__(f"request {request_id} cancelled: client disconnected")
+        self.request_id = request_id
+
+
+_CANCEL_LOCK = threading.Lock()
+_CANCEL_WATCHED: set = set()
+_CANCELLED: set = set()
+
+
+def watch_request_cancellation(request_id: str) -> None:
+    """Start honouring cancel_request() for this request id."""
+    if not request_id:
+        return
+    with _CANCEL_LOCK:
+        _CANCEL_WATCHED.add(request_id)
+        _CANCELLED.discard(request_id)
+
+
+def cancel_request(request_id: str) -> bool:
+    """Mark a watched request cancelled. Returns False if it is not watched."""
+    if not request_id:
+        return False
+    with _CANCEL_LOCK:
+        if request_id not in _CANCEL_WATCHED:
+            return False
+        _CANCELLED.add(request_id)
+        return True
+
+
+def is_request_cancelled(request_id: Optional[str] = None) -> bool:
+    rid = _resolve_request_id(request_id)
+    if not rid:
+        return False
+    with _CANCEL_LOCK:
+        return rid in _CANCELLED
+
+
+def raise_if_request_cancelled(request_id: Optional[str] = None) -> None:
+    """Raise RequestCancelled if the (current-context) request was cancelled."""
+    rid = _resolve_request_id(request_id)
+    if rid and is_request_cancelled(rid):
+        raise RequestCancelled(rid)
+
+
+def release_request_cancellation(request_id: str) -> None:
+    """Forget a finished request (called when its background task ends)."""
+    with _CANCEL_LOCK:
+        _CANCEL_WATCHED.discard(request_id)
+        _CANCELLED.discard(request_id)

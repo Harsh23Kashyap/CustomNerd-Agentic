@@ -11,16 +11,11 @@ Run with:
 
 from __future__ import annotations
 
-import asyncio
+import hashlib
 import importlib
-import json
-import os
 import re
 import sys
-import tempfile
-import unittest
 from pathlib import Path
-from unittest.mock import patch
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 BACKEND_DIR = REPO_ROOT / "customnerd-backend"
@@ -47,45 +42,82 @@ def client():
     return TestClient(app)
 
 
+# /load_state copies these out of saved_states onto the live tree. The test
+# must never write them: a crash used to leave the stubs in place.
+_LOAD_STATE_LIVE_FILES = (
+    BACKEND_DIR / "openai_prompts.py",
+    BACKEND_DIR / "user_list_search.py",
+    BACKEND_DIR / "user_search_apis.py",
+    BACKEND_DIR / "clean_query.py",
+    BACKEND_DIR / "historical_answer.json",
+    BACKEND_DIR / "variables.env",
+    WEBSITE_DIR / "user_env.js",
+    WEBSITE_DIR / "assets" / "customnerd_logo.png",
+)
+
+
+def _file_token(path: Path):
+    if not path.exists():
+        return None
+    data = path.read_bytes()
+    return (len(data), hashlib.sha256(data).hexdigest())
+
+
 @pytest.fixture
-def tmp_nerd(tmp_path, monkeypatch):
-    """Create a fake nerd pack on disk, monkeypatch the active-nerd lookup, and yield the path."""
-    nerd_name = "TestNerd"
-    nerd_dir = tmp_path / "customnerd-backend" / "saved_states" / nerd_name
-    nerd_dir.mkdir(parents=True)
+def isolated_load_state(tmp_path, monkeypatch):
+    """Point /load_state at a temp tree so the live source files stay untouched.
 
-    # Files that /save_state writes for a nerd
-    (nerd_dir / "openai_prompts.py").write_text("# openai prompts for TestNerd\n")
-    (nerd_dir / "user_env.js").write_text("// TestNerd user_env\n")
-    (nerd_dir / "user_list_search.py").write_text("# TestNerd user_list_search\n")
-    (nerd_dir / "user_search_apis.py").write_text("# TestNerd user_search_apis\n")
-    (nerd_dir / "clean_query.py").write_text("# TestNerd clean_query\n")
-    (nerd_dir / "variables.env").write_text("LLM=OpenAI\nOPENAI_API_KEY=sk-test\n")
-    (nerd_dir / "historical_answer.json").write_text("[]")
+    load_state resolves its directories from main.__file__. A temp main.py
+    anchor makes every copy, including the stubs, land under tmp_path.
+    """
+    import main
+    import helper_functions as hf
 
-    # Pretend the saved-state dir is relative to backend_dir so /load_state finds it.
-    backend_tmp = tmp_path / "customnerd-backend"
-    backend_tmp.mkdir(exist_ok=True)
-    backend_root_clean_query = backend_tmp / "clean_query.py"
-    backend_root_clean_query.write_text("# OLD clean_query\n")
+    before = {path: _file_token(path) for path in _LOAD_STATE_LIVE_FILES}
 
-    # Patch BACKEND_DIR resolution by monkeypatching os.path.dirname in the load_state path.
-    # Simpler: place TestNerd inside the real saved_states dir.
-    real_nerd_dir = BACKEND_DIR / "saved_states" / nerd_name
-    if real_nerd_dir.exists():
-        pytest.skip(f"Test nerd {nerd_name} already exists in saved_states")
-    real_nerd_dir.mkdir(parents=True)
-    for f in ["openai_prompts.py", "user_env.js", "user_list_search.py",
-              "user_search_apis.py", "clean_query.py", "variables.env",
-              "historical_answer.json"]:
-        (real_nerd_dir / f).write_text(f"# {f} for TestNerd\n")
+    backend = tmp_path / "customnerd-backend"
+    website = tmp_path / "customnerd-website"
+    nerd = backend / "saved_states" / "TestNerd"
+    nerd.mkdir(parents=True)
+    (website / "assets").mkdir(parents=True)
+    (backend / "main.py").write_text("# path anchor for load_state\n", encoding="utf-8")
+    (backend / "clean_query.py").write_text("# OLD clean_query\n", encoding="utf-8")
+    for name in (
+        "openai_prompts.py",
+        "user_list_search.py",
+        "user_search_apis.py",
+        "variables.env",
+        "historical_answer.json",
+    ):
+        (backend / name).write_text(f"# original {name}\n", encoding="utf-8")
+    (website / "user_env.js").write_text("// original user_env\n", encoding="utf-8")
+    for name in (
+        "openai_prompts.py",
+        "user_env.js",
+        "user_list_search.py",
+        "user_search_apis.py",
+        "clean_query.py",
+        "variables.env",
+        "historical_answer.json",
+    ):
+        # Comment-only variables.env: nothing here can override a real key.
+        (nerd / name).write_text(f"# {name} for TestNerd\n", encoding="utf-8")
 
-    yield real_nerd_dir
-
-    # Cleanup
-    import shutil
-    if real_nerd_dir.exists():
-        shutil.rmtree(real_nerd_dir)
+    monkeypatch.setattr(main, "__file__", str(backend / "main.py"))
+    monkeypatch.setattr(hf, "_active_nerd_state_path", str(tmp_path / "active_nerd_state.txt"))
+    saved_name = hf._active_nerd_name
+    saved_override = dict(hf._retrieval_profile_override)
+    try:
+        yield {"backend": backend, "website": website}
+    finally:
+        hf._active_nerd_name = saved_name
+        hf._retrieval_profile_override = saved_override
+        changed = [
+            str(path.relative_to(REPO_ROOT))
+            for path in _LOAD_STATE_LIVE_FILES
+            if _file_token(path) != before[path]
+        ]
+        assert not changed, f"/load_state mutated live files: {changed}"
 
 
 # ---------------------------------------------------------------------------
@@ -133,25 +165,26 @@ class TestLoadStateRestoresCleanQuery:
             f"BUG: /load_state files_to_copy is missing files that /save_state writes: {missing}"
         )
 
-    def test_load_state_copies_clean_query(self, client, tmp_nerd):
-        """End-to-end: loading a saved nerd must copy clean_query.py to backend_dir."""
-        # Snapshot backend's clean_query.py before
-        clean_query_dst = BACKEND_DIR / "clean_query.py"
-        backup = clean_query_dst.read_text()
-        try:
-            r = client.post("/load_state", data={"state_name": "TestNerd"})
-            assert r.status_code == 200, f"load_state failed: {r.text}"
-            # The nerd's clean_query.py is "# clean_query.py for TestNerd"
-            # If load_state restored it, the backend file is no longer the previous contents.
-            assert clean_query_dst.read_text() != backup, (
-                "load_state did not update backend clean_query.py"
-            )
-            assert "TestNerd" in clean_query_dst.read_text(), (
-                "load_state restored clean_query.py but with wrong content"
-            )
-        finally:
-            # Restore the original clean_query.py so we don't leave the env in a bad state.
-            clean_query_dst.write_text(backup)
+    def test_load_state_copies_clean_query(self, client, isolated_load_state):
+        """End-to-end: loading a saved nerd must copy clean_query.py into the backend dir.
+
+        The backend dir is the temp tree from isolated_load_state, not the repo.
+        """
+        backend = isolated_load_state["backend"]
+        website = isolated_load_state["website"]
+        clean_query_dst = backend / "clean_query.py"
+        before = clean_query_dst.read_text(encoding="utf-8")
+        r = client.post("/load_state", data={"state_name": "TestNerd"})
+        assert r.status_code == 200, f"load_state failed: {r.text}"
+        restored = clean_query_dst.read_text(encoding="utf-8")
+        assert restored != before, "load_state did not update backend clean_query.py"
+        assert "TestNerd" in restored, (
+            "load_state restored clean_query.py but with wrong content"
+        )
+        for name in ("openai_prompts.py", "user_list_search.py", "user_search_apis.py"):
+            text = (backend / name).read_text(encoding="utf-8")
+            assert "TestNerd" in text, f"load_state did not copy {name} into the temp backend"
+        assert "TestNerd" in (website / "user_env.js").read_text(encoding="utf-8")
 
 
 # ---------------------------------------------------------------------------
@@ -368,7 +401,7 @@ class TestSSEIdleTimeout:
 class TestDocsUpdated:
     def test_venv_drift_fixed_in_backend_readme(self):
         """Backend_README.md must reference nerd_engine_venv, not bare 'venv'."""
-        text = (REPO_ROOT / "Documentation" / "Design" / "Backend_README.md").read_text()
+        text = (REPO_ROOT / "Documentation" / "Design" / "Backend_README.md").read_text(encoding="utf-8")
         # The line `source venv/bin/activate` is the bad one. After fix it should be nerd_engine_venv.
         assert "source venv/bin/activate" not in text, (
             "Backend_README.md still says `source venv/bin/activate` — should be `nerd_engine_venv/bin/activate`"
@@ -376,12 +409,12 @@ class TestDocsUpdated:
         assert "nerd_engine_venv/bin/activate" in text
 
     def test_venv_drift_fixed_in_installation_case_studies(self):
-        text = (REPO_ROOT / "Documentation" / "INSTALLATION_CASE_STUDIES.md").read_text()
+        text = (REPO_ROOT / "Documentation" / "installation" / "INSTALLATION_CASE_STUDIES.md").read_text(encoding="utf-8")
         assert "source venv/bin/activate" not in text
         assert "nerd_engine_venv/bin/activate" in text
 
     def test_venv_drift_fixed_in_detailed_documentation(self):
-        text = (REPO_ROOT / "Documentation" / "DETAILED_PROJECT_DOCUMENTATION.md").read_text()
+        text = (REPO_ROOT / "Documentation" / "architecture" / "DETAILED_PROJECT_DOCUMENTATION.md").read_text(encoding="utf-8")
         # The project-structure tree line used to say `venv/`. Should now say `nerd_engine_venv/`.
         assert "├── venv/" not in text, (
             "DETAILED_PROJECT_DOCUMENTATION.md project tree still lists `venv/` — should be `nerd_engine_venv/`"
@@ -391,11 +424,11 @@ class TestDocsUpdated:
     def test_pipeline_stage_count_drift_fixed(self):
         """All three docs must now mention the canonical 7 stages, not 9 or 10."""
         for fname, expected_old in [
-            ("ARCHITECTURE_SUMMARY.md", "9-stage"),
-            ("CASE_STUDIES_SUMMARY.md", "9-stage"),
-            ("DETAILED_PROJECT_DOCUMENTATION.md", "10-stage"),
+            ("architecture/ARCHITECTURE_SUMMARY.md", "9-stage"),
+            ("case-studies/CASE_STUDIES_SUMMARY.md", "9-stage"),
+            ("architecture/DETAILED_PROJECT_DOCUMENTATION.md", "10-stage"),
         ]:
-            text = (REPO_ROOT / "Documentation" / fname).read_text()
+            text = (REPO_ROOT / "Documentation" / fname).read_text(encoding="utf-8")
             assert expected_old not in text, (
                 f"{fname} still says `{expected_old} processing pipeline` — "
                 f"should be the canonical 7 stages from LIFECYCLE_ORDER."

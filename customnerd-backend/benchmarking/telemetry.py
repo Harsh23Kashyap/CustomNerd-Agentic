@@ -67,10 +67,10 @@ def _normalize_usage(usage: Any) -> Dict[str, int]:
     def _to_int(value: Any) -> int:
         try:
             return int(value)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             try:
                 return int(float(value))
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 return 0
 
     if usage is None:

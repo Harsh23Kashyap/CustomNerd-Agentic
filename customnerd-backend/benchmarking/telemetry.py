@@ -124,7 +124,7 @@ def _normalize_usage(usage: Any) -> Dict[str, int]:
     }
 
 
-def _resolve_rates(provider: str, model: str) -> Dict[str, float]:
+def _resolve_rates(provider: str, model: str) -> Optional[Dict[str, float]]:
     p = (provider or "").strip().lower()
     m = (model or "").strip()
     models = _PRICING_PER_1K.get(p, {})
@@ -133,7 +133,7 @@ def _resolve_rates(provider: str, model: str) -> Dict[str, float]:
     for key, rates in models.items():
         if key != "__default__" and m.startswith(key):
             return rates
-    return models.get("__default__", {"input": 0.0, "output": 0.0})
+    return models.get("__default__")
 
 
 def _new_request_state(request_id: str, question_id: Optional[str], retrieval_mode: Optional[str]) -> Dict[str, Any]:
@@ -277,7 +277,9 @@ def record_llm_call(
             if tokens["total_tokens"] == 0:
                 tokens["total_tokens"] = tokens["input_tokens"] + tokens["output_tokens"]
 
-            rates = _resolve_rates(provider, model)
+            configured_rates = _resolve_rates(provider, model)
+            pricing_known = configured_rates is not None
+            rates = configured_rates or {"input": 0.0, "output": 0.0}
             call_cost = (
                 (tokens["input_tokens"] / 1000.0) * rates["input"]
                 + (tokens["output_tokens"] / 1000.0) * rates["output"]
@@ -299,6 +301,7 @@ def record_llm_call(
                     "output_tokens": tokens["output_tokens"],
                     "total_tokens": tokens["total_tokens"],
                     "estimated_cost_usd": round(call_cost, 8),
+                    "pricing_known": pricing_known,
                 }
             )
             lifecycle = state.get("lifecycle", {})
@@ -354,6 +357,8 @@ def finalize_request(request_id: str) -> Dict[str, Any]:
                 "total_tokens": 0,
                 "estimated_cost_usd": 0.0,
                 "llm_calls": [],
+                "cost_estimate_complete": False,
+                "unpriced_llm_calls_count": 0,
                 "lifecycle": {},
             }
         state["runtime_seconds"] = round(max(0.0, time.time() - state["started_at"]), 3)
@@ -370,6 +375,13 @@ def finalize_request(request_id: str) -> Dict[str, Any]:
             "total_tokens": int(state.get("total_tokens", 0)),
             "estimated_cost_usd": round(float(state.get("estimated_cost_usd", 0.0)), 8),
             "llm_calls": list(state.get("llm_calls", [])),
+            # Coverage of this static estimate, not a current tariff or bill.
+            "cost_estimate_complete": bool(state.get("llm_calls")) and all(
+                call.get("pricing_known", False) for call in state.get("llm_calls", [])
+            ),
+            "unpriced_llm_calls_count": sum(
+                not call.get("pricing_known", False) for call in state.get("llm_calls", [])
+            ),
             "lifecycle": lifecycle,
         }
         _REQUESTS.pop(request_id, None)

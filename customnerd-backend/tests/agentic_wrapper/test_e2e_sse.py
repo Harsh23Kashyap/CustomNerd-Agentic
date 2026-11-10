@@ -588,3 +588,16 @@ def test_invalid_agent_knobs_fall_back(env, monkeypatch):
     res = ask(env["base"], "Does folic acid improve memory?", agent_mode="rule")
     lim = res["final"]["agent"]["limits"]
     assert lim["max_steps"] == 12 and lim["max_llm_calls"] == 2 and lim["url_enrich"] == "auto"
+
+
+def test_benchmark_result_exposes_pricing_coverage_without_claiming_billing(env):
+    # The fake OpenAI model uses the configured legacy model name. This checks
+    # payload propagation only, not provider pricing, accuracy or an invoice.
+    res = ask(env['base'], 'Does folic acid improve memory?', agent_mode='rule')
+    final = res['final']
+    assert final and res['error'] is None
+    assert isinstance(final['cost_estimate_complete'], bool)
+    calls = final['llm_calls']
+    assert final['unpriced_llm_calls_count'] == sum(not c['pricing_known'] for c in calls)
+    assert final['cost_estimate_complete'] == (bool(calls) and all(c['pricing_known'] for c in calls))
+    assert final['llm_cost_usd_estimate'] == final['estimated_cost_usd']

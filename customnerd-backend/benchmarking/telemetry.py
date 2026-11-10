@@ -1,4 +1,5 @@
 import os
+import math
 import threading
 import time
 from contextlib import contextmanager
@@ -280,10 +281,20 @@ def record_llm_call(
             configured_rates = _resolve_rates(provider, model)
             pricing_known = configured_rates is not None
             rates = configured_rates or {"input": 0.0, "output": 0.0}
-            call_cost = (
-                (tokens["input_tokens"] / 1000.0) * rates["input"]
-                + (tokens["output_tokens"] / 1000.0) * rates["output"]
-            )
+            cost_estimate_error = None
+            try:
+                call_cost = (
+                    (tokens["input_tokens"] / 1000.0) * rates["input"]
+                    + (tokens["output_tokens"] / 1000.0) * rates["output"]
+                )
+                if not math.isfinite(call_cost + state["estimated_cost_usd"]):
+                    raise OverflowError("cost estimate is not finite")
+            except OverflowError:
+                # Preserve the completed call and its integer token counts.
+                # Keep the numeric subtotal JSON-safe without claiming a full
+                # estimate when floating-point USD arithmetic cannot hold it.
+                call_cost = 0.0
+                cost_estimate_error = "numeric_overflow"
             lifecycle_stage = _LIFECYCLE_STAGE_CTX.get() or "Unscoped"
 
             state["input_tokens"] += tokens["input_tokens"]
@@ -302,6 +313,7 @@ def record_llm_call(
                     "total_tokens": tokens["total_tokens"],
                     "estimated_cost_usd": round(call_cost, 8),
                     "pricing_known": pricing_known,
+                    "cost_estimate_error": cost_estimate_error,
                 }
             )
             lifecycle = state.get("lifecycle", {})
@@ -359,6 +371,7 @@ def finalize_request(request_id: str) -> Dict[str, Any]:
                 "llm_calls": [],
                 "cost_estimate_complete": False,
                 "unpriced_llm_calls_count": 0,
+                "uncosted_llm_calls_count": 0,
                 "lifecycle": {},
             }
         state["runtime_seconds"] = round(max(0.0, time.time() - state["started_at"]), 3)
@@ -377,7 +390,11 @@ def finalize_request(request_id: str) -> Dict[str, Any]:
             "llm_calls": list(state.get("llm_calls", [])),
             # Coverage of this static estimate, not a current tariff or bill.
             "cost_estimate_complete": bool(state.get("llm_calls")) and all(
-                call.get("pricing_known", False) for call in state.get("llm_calls", [])
+                call.get("pricing_known", False) and not call.get("cost_estimate_error")
+                for call in state.get("llm_calls", [])
+            ),
+            "uncosted_llm_calls_count": sum(
+                bool(call.get("cost_estimate_error")) for call in state.get("llm_calls", [])
             ),
             "unpriced_llm_calls_count": sum(
                 not call.get("pricing_known", False) for call in state.get("llm_calls", [])

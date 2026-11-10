@@ -601,3 +601,17 @@ def test_benchmark_result_exposes_pricing_coverage_without_claiming_billing(env)
     assert final['unpriced_llm_calls_count'] == sum(not c['pricing_known'] for c in calls)
     assert final['cost_estimate_complete'] == (bool(calls) and all(c['pricing_known'] for c in calls))
     assert final['llm_cost_usd_estimate'] == final['estimated_cost_usd']
+
+
+def test_benchmark_sse_keeps_calls_when_cost_arithmetic_overflows(env, monkeypatch):
+    from benchmarking import telemetry
+    # Fixture-only numeric boundary, no rate change outside this test.
+    monkeypatch.setattr(telemetry, '_resolve_rates', lambda *_: {'input': float('inf'), 'output': 0})
+    res = ask(env['base'], 'Does folic acid improve memory?', agent_mode='rule')
+    final = res['final']
+    assert final and res['error'] is None
+    assert final['llm_calls_count'] > 0
+    assert final['uncosted_llm_calls_count'] == final['llm_calls_count']
+    assert final['cost_estimate_complete'] is False
+    assert final['estimated_cost_usd'] == 0
+    assert all(c['cost_estimate_error'] == 'numeric_overflow' for c in final['llm_calls'])

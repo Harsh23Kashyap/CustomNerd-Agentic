@@ -174,6 +174,13 @@ def set_request_context(request_id: str) -> None:
 
 
 def clear_request_context(request_id: Optional[str] = None) -> None:
+    """Clear only the named active context; no argument clears unconditionally.
+
+    Finalizing a different request must not erase the active request's
+    telemetry attribution or current-context cancellation lookup.
+    """
+    if request_id is not None and _REQUEST_ID_CTX.get() != request_id:
+        return
     _REQUEST_ID_CTX.set(None)
     _LIFECYCLE_STAGE_CTX.set(None)
 

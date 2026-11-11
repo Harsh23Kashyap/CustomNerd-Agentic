@@ -64,65 +64,53 @@ def _estimate_tokens(text: str) -> int:
         return max(1, int(len(text.split()) * 1.3))
 
 
-def _normalize_usage(usage: Any) -> Dict[str, int]:
-    def _to_int(value: Any) -> int:
+def _normalize_usage_with_sources(usage: Any):
+    """Keep legacy normalized counts while identifying their supplied sources.
+
+    provider_reported means a supplied nonnegative value was normalized. It
+    does not verify that the provider counted every token or billed that value.
+    """
+    def read(name):
+        return usage.get(name) if isinstance(usage, dict) else getattr(usage, name, None)
+
+    def pick(names):
+        # Preserve legacy first-truthy alias precedence, including explicit
+        # zero falling through to another supplied alias when one is nonzero.
+        zero = None
+        for name in names:
+            value = read(name)
+            if value:
+                return value
+            if value is not None and zero is None:
+                zero = value
+        return zero
+
+    def normalize(raw):
         try:
-            return int(value)
+            number = int(raw)
         except (TypeError, ValueError, OverflowError):
             try:
-                return int(float(value))
+                number = int(float(raw))
             except (TypeError, ValueError, OverflowError):
-                return 0
+                return 0, 'unavailable'
+        return number, 'provider_reported' if number >= 0 else 'unavailable'
 
-    if usage is None:
-        return {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
+    input_tokens, input_source = normalize(pick(('prompt_tokens', 'input_tokens', 'prompt_token_count')))
+    output_tokens, output_source = normalize(pick(('completion_tokens', 'output_tokens', 'candidates_token_count')))
+    raw_total = pick(('total_tokens', 'total_token_count'))
+    if raw_total:
+        total_tokens, total_source = normalize(raw_total)
+    else:
+        total_tokens = input_tokens + output_tokens
+        total_source = ('component_derived' if 'provider_reported' in (input_source, output_source)
+                        else 'unavailable')
+    return ({'input_tokens': max(0, input_tokens), 'output_tokens': max(0, output_tokens),
+             'total_tokens': max(0, total_tokens)},
+            {'input_tokens': input_source, 'output_tokens': output_source, 'total_tokens': total_source})
 
-    if isinstance(usage, dict):
-        input_tokens = _to_int(
-            usage.get("prompt_tokens")
-            or usage.get("input_tokens")
-            or usage.get("prompt_token_count")
-            or 0
-        )
-        output_tokens = _to_int(
-            usage.get("completion_tokens")
-            or usage.get("output_tokens")
-            or usage.get("candidates_token_count")
-            or 0
-        )
-        total_tokens = _to_int(
-            usage.get("total_tokens")
-            or usage.get("total_token_count")
-            or (input_tokens + output_tokens)
-        )
-        return {
-            "input_tokens": max(0, input_tokens),
-            "output_tokens": max(0, output_tokens),
-            "total_tokens": max(0, total_tokens),
-        }
 
-    input_tokens = _to_int(
-        getattr(usage, "prompt_tokens", 0)
-        or getattr(usage, "input_tokens", 0)
-        or getattr(usage, "prompt_token_count", 0)
-        or 0
-    )
-    output_tokens = _to_int(
-        getattr(usage, "completion_tokens", 0)
-        or getattr(usage, "output_tokens", 0)
-        or getattr(usage, "candidates_token_count", 0)
-        or 0
-    )
-    total_tokens = _to_int(
-        getattr(usage, "total_tokens", 0)
-        or getattr(usage, "total_token_count", 0)
-        or (input_tokens + output_tokens)
-    )
-    return {
-        "input_tokens": max(0, input_tokens),
-        "output_tokens": max(0, output_tokens),
-        "total_tokens": max(0, total_tokens),
-    }
+def _normalize_usage(usage: Any) -> Dict[str, int]:
+    return _normalize_usage_with_sources(usage)[0]
 
 
 def _resolve_rates(provider: str, model: str) -> Optional[Dict[str, float]]:
@@ -270,13 +258,17 @@ def record_llm_call(
             if state is None:
                 return
 
-            tokens = _normalize_usage(usage)
+            tokens, token_sources = _normalize_usage_with_sources(usage)
             if tokens["input_tokens"] == 0 and prompt_text:
                 tokens["input_tokens"] = _estimate_tokens(prompt_text)
+                token_sources["input_tokens"] = "text_estimate"
             if tokens["output_tokens"] == 0 and completion_text:
                 tokens["output_tokens"] = _estimate_tokens(completion_text)
+                token_sources["output_tokens"] = "text_estimate"
             if tokens["total_tokens"] == 0:
                 tokens["total_tokens"] = tokens["input_tokens"] + tokens["output_tokens"]
+                if any(source != "unavailable" for source in token_sources.values()):
+                    token_sources["total_tokens"] = "component_derived"
 
             configured_rates = _resolve_rates(provider, model)
             pricing_known = configured_rates is not None
@@ -313,6 +305,7 @@ def record_llm_call(
                     "total_tokens": tokens["total_tokens"],
                     "estimated_cost_usd": round(call_cost, 8),
                     "pricing_known": pricing_known,
+                    "token_sources": token_sources,
                     "cost_estimate_error": cost_estimate_error,
                 }
             )
@@ -370,6 +363,9 @@ def finalize_request(request_id: str) -> Dict[str, Any]:
                 "estimated_cost_usd": 0.0,
                 "llm_calls": [],
                 "cost_estimate_complete": False,
+                "token_counts_provider_only": False,
+                "estimated_token_calls_count": 0,
+                "unavailable_token_calls_count": 0,
                 "unpriced_llm_calls_count": 0,
                 "uncosted_llm_calls_count": 0,
                 "lifecycle": {},
@@ -388,6 +384,19 @@ def finalize_request(request_id: str) -> Dict[str, Any]:
             "total_tokens": int(state.get("total_tokens", 0)),
             "estimated_cost_usd": round(float(state.get("estimated_cost_usd", 0.0)), 8),
             "llm_calls": list(state.get("llm_calls", [])),
+            # Provenance of saved counts only, not correctness or billing proof.
+            "token_counts_provider_only": bool(state.get("llm_calls")) and all(
+                all(call["token_sources"][field] == "provider_reported"
+                    for field in ("input_tokens", "output_tokens"))
+                and call["token_sources"]["total_tokens"] in ("provider_reported", "component_derived")
+                for call in state.get("llm_calls", [])
+            ),
+            "estimated_token_calls_count": sum(
+                "text_estimate" in call["token_sources"].values() for call in state.get("llm_calls", [])
+            ),
+            "unavailable_token_calls_count": sum(
+                "unavailable" in call["token_sources"].values() for call in state.get("llm_calls", [])
+            ),
             # Coverage of this static estimate, not a current tariff or bill.
             "cost_estimate_complete": bool(state.get("llm_calls")) and all(
                 call.get("pricing_known", False) and not call.get("cost_estimate_error")

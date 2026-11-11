@@ -615,3 +615,18 @@ def test_benchmark_sse_keeps_calls_when_cost_arithmetic_overflows(env, monkeypat
     assert final['cost_estimate_complete'] is False
     assert final['estimated_cost_usd'] == 0
     assert all(c['cost_estimate_error'] == 'numeric_overflow' for c in final['llm_calls'])
+
+
+def test_benchmark_sse_preserves_token_provenance(env, monkeypatch):
+    from benchmarking import telemetry
+    monkeypatch.setattr(telemetry, '_normalize_usage_with_sources', lambda usage: (
+        {'input_tokens':3,'output_tokens':2,'total_tokens':5},
+        {'input_tokens':'text_estimate','output_tokens':'unavailable','total_tokens':'component_derived'}))
+    res = ask(env['base'], 'Does folic acid improve memory?', agent_mode='rule')
+    final = res['final']
+    assert final and res['error'] is None
+    assert final['token_counts_provider_only'] is False
+    assert final['estimated_token_calls_count'] == final['llm_calls_count']
+    assert final['unavailable_token_calls_count'] == final['llm_calls_count']
+    assert final['llm_total_tokens'] == final['total_tokens']
+    assert all(c['token_sources']['input_tokens'] == 'text_estimate' for c in final['llm_calls'])

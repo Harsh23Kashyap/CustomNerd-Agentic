@@ -142,6 +142,7 @@ def _new_request_state(request_id: str, question_id: Optional[str], retrieval_mo
         "question_id": str(question_id) if question_id is not None else None,
         "retrieval_mode": retrieval_mode,
         "started_at": time.time(),
+        "started_monotonic": time.monotonic(),
         "runtime_seconds": 0.0,
         "input_tokens": 0,
         "output_tokens": 0,
@@ -227,11 +228,11 @@ def lifecycle_scope(stage: str, *, request_id: Optional[str] = None):
         return
     prev_stage = _LIFECYCLE_STAGE_CTX.get()
     _LIFECYCLE_STAGE_CTX.set(stage)
-    t0 = time.time()
+    t0 = time.monotonic()
     try:
         yield
     finally:
-        elapsed = max(0.0, time.time() - t0)
+        elapsed = max(0.0, time.monotonic() - t0)
         add_stage_runtime(stage, elapsed, request_id=rid)
         _LIFECYCLE_STAGE_CTX.set(prev_stage)
 
@@ -377,7 +378,15 @@ def finalize_request(request_id: str) -> Dict[str, Any]:
                 "uncosted_llm_calls_count": 0,
                 "lifecycle": {},
             }
-        state["runtime_seconds"] = round(max(0.0, time.time() - state["started_at"]), 3)
+        finished_monotonic = time.monotonic()
+        # Legacy in-process state may lack the private monotonic origin. We
+        # cannot reconstruct its duration from a wall clock: report zero rather
+        # than raise or mix clock domains. One clock read keeps that fallback
+        # exactly zero without adding a synthetic elapsed interval.
+        started_monotonic = state.get("started_monotonic", finished_monotonic)
+        state["runtime_seconds"] = round(
+            max(0.0, finished_monotonic - started_monotonic), 3
+        )
         lifecycle = state.get("lifecycle", {})
         for stage_name, stage_data in lifecycle.items():
             stage_data["runtime_seconds"] = round(float(stage_data.get("runtime_seconds", 0.0)), 6)

@@ -718,3 +718,10 @@ A: Rate limits depend on your API keys and the specific academic database polici
 ## License
 
 This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
+
+### Offline paired-run audit
+
+Before paired statistics, validate saved off/rule JSON records against their
+explicit gold CSV with `scripts/verify_paired_runs.py`. This local-only tool
+checks coverage and record consistency, not model execution or answer quality.
+See [the contract and CLI guide](docs/PAIRED_RUN_AUDIT.md).

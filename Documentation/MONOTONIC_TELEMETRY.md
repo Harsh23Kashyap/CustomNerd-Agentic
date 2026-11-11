@@ -19,3 +19,18 @@ Fork-only stack on exact PR6 head `ccc499a3bc25c761b2d45e095bc0ae76b1831cc1`, ta
 - New cases control wall/monotonic clocks independently: backward/forward wall jumps, nested scopes on success/exception, restored caller stage, repeated rounded durations, unchanged call timestamps/tokens, unchanged wall start metadata and no private clock-origin field in the final report.
 
 No live model/provider/scorer call, paid run, merge or deployment. Local SSE tests use controlled providers. Cost/rate/quality/billing conclusions are outside these timing checks.
+
+## Review follow-up: legacy in-process state
+
+If private request state lacks `started_monotonic`, finalize uses the single
+finish-clock reading as its origin and returns runtime_seconds 0.0. This zero
+is a compatibility placeholder, not a recovered elapsed measurement. Wall-clock
+`started_at` is not subtracted from a monotonic clock. Existing calls, token/cost
+records, lifecycle data and context cleanup remain intact. A present monotonic
+origin retains the normal calculation.
+
+Request state is process-local and is not restored across restarts; this test
+does not establish that a live request survives deployment. Monotonic and older
+wall-clock durations can differ slightly even without a clock correction. Do
+not directly compare historical benchmark timings as if the measurement method
+were unchanged. This change makes no speed or provider-latency claim.

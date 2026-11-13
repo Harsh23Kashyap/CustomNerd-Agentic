@@ -195,6 +195,13 @@ def clear_lifecycle_stage() -> None:
 
 
 def add_stage_runtime(stage: str, runtime_seconds: float, *, request_id: Optional[str] = None) -> None:
+    try:
+        duration = float(runtime_seconds)
+    except (TypeError, ValueError, OverflowError):
+        return
+    if not math.isfinite(duration):
+        return
+    duration = max(0.0, duration)
     rid = _resolve_request_id(request_id)
     if not rid:
         return
@@ -204,6 +211,10 @@ def add_stage_runtime(stage: str, runtime_seconds: float, *, request_id: Optiona
             return
         lifecycle = state.get("lifecycle", {})
         stage_entry = lifecycle.get(stage)
+        previous = float(stage_entry.get("runtime_seconds", 0.0)) if stage_entry else 0.0
+        total = previous + duration
+        if not math.isfinite(total):
+            return
         if stage_entry is None:
             stage_entry = {
                 "runtime_seconds": 0.0,
@@ -214,10 +225,7 @@ def add_stage_runtime(stage: str, runtime_seconds: float, *, request_id: Optiona
                 "llm_calls_count": 0,
             }
             lifecycle[stage] = stage_entry
-        stage_entry["runtime_seconds"] = round(
-            float(stage_entry.get("runtime_seconds", 0.0)) + max(0.0, runtime_seconds),
-            6,
-        )
+        stage_entry["runtime_seconds"] = round(total, 6)
 
 
 @contextmanager

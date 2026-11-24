@@ -1,0 +1,193 @@
+{
+  "nerd_id": "CloudNerd",
+  "description": "Fictional offline contract example for Stack Overflow cloud wrapper (agentic branch).",
+  "request": {
+    "endpoint": "POST /process_detailed_combined_query",
+    "content_type": "multipart/form-data",
+    "fields": {
+      "user_query": "How do you configure fictional FAKE-K8S ingress with TLS on a placeholder cluster?",
+      "search_pubmed": true,
+      "search_pmid": false,
+      "pmids": null,
+      "search_pdf": false,
+      "question_id": "fixture-q-cloud-001",
+      "benchmark_mode": true,
+      "agent_mode": "linear",
+      "files": null
+    }
+  },
+  "session_response": {
+    "status_code": 200,
+    "body_shape": {
+      "session_id": "fictional-uuid-cloud-e5f6g7h8"
+    }
+  },
+  "sse_events": {
+    "success_sequence": [
+      {
+        "kind": "progress",
+        "payload_envelope": { "update": "Creating a procedure..." }
+      },
+      {
+        "kind": "progress",
+        "payload_envelope": { "update": "Generating Search Queries..." }
+      },
+      {
+        "kind": "progress",
+        "payload_envelope": { "update": { "agent_step": "fixture-subagent", "detail": "Searching tagged kubernetes" } }
+      },
+      {
+        "kind": "terminal_answer",
+        "payload_envelope": {
+          "update": {
+            "end_output": "Fictional answer: use a placeholder IngressClass and cert-manager issuer [FAKE-SO-1].",
+            "citations_obj": [
+              {
+                "index": 1,
+                "title": "Fictional Stack Overflow: TLS ingress",
+                "post_id": 88887777,
+                "url": "https://stackoverflow.com/questions/fake/88887777"
+              }
+            ],
+            "duration_seconds": 8.2,
+            "llm_total_tokens": 900,
+            "agent": {
+              "mode": "linear",
+              "stop_reason": "answered",
+              "steps": 7,
+              "search_attempts": 1,
+              "relevant_articles": 2,
+              "retrieval_confidence": "medium",
+              "llm_calls": 14,
+              "total_tokens": 900,
+              "runtime_seconds": 8.2,
+              "decisions": [],
+              "limits": {
+                "max_steps": 12,
+                "max_llm_calls": 60,
+                "max_total_tokens": 200000,
+                "max_seconds": 900,
+                "max_search_attempts": 2,
+                "max_question_chars": 2000,
+                "fast_organize": true,
+                "url_enrich": "auto",
+                "min_abstract_chars": 200
+              }
+            }
+          }
+        },
+        "closes_stream": true,
+        "wrapper_agent_info_contract": {
+          "note": "Agent block lives under update.agent with mode/stop_reason/limits; not a separate agent_info top-level key."
+        }
+      }
+    ],
+    "terminal_error_variant_contract": {
+      "kind": "terminal_error",
+      "preceding_progress": {
+        "payload_envelope": {
+          "update": "ERROR: RuntimeError: Error collecting articles: fictional failure"
+        },
+        "closes_stream": false
+      },
+      "payload_envelope": {
+        "error": {
+          "type": "internal_error",
+          "message": "RuntimeError: Error collecting articles: fictional failure",
+          "stage": "retrieve",
+          "session_id": "fictional-uuid-cloud-e5f6g7h8"
+        }
+      },
+      "closes_stream": true,
+      "jake_repo_analog": {
+        "kind": "progress",
+        "payload_envelope": { "update": "ERROR: Error collecting articles: fictional failure" },
+        "closes_stream": false,
+        "note": "Jake branch: no structured terminal error; stream stayed open."
+      }
+    }
+  },
+  "config": {
+    "agent_mode": {
+      "supported_values": ["off", "rule", "linear"],
+      "linear_maps_to": "Controller + LinearPolicy (original step order parity)",
+      "rule_maps_to": "Controller + RulePolicy"
+    },
+    "retrieval_profile_after_load_state": {
+      "mode": "cascade",
+      "lexicon_contains": ["kubernetes", "terraform", "aws"],
+      "source": "RETRIEVAL_NERD_PROFILES.CloudNerd",
+      "jake_fixture_note": "Jake CloudNerd fixture used retrieval mode agentic; this branch has cascade only."
+    },
+    "agentic_llm": {
+      "chat_model_env": "OPENAI_CHAT_MODEL",
+      "default_chat_model": "gpt-6.1-sol"
+    },
+    "retrieval_limits": {
+      "min_articles": 2,
+      "max_queries_p1": 8
+    },
+    "agentic_controller_limits": {
+      "max_steps": 12,
+      "max_llm_calls": 60,
+      "max_total_tokens": 200000,
+      "max_seconds": 900,
+      "max_search_attempts": 2,
+      "source": "agentic.config.AgentConfig"
+    }
+  },
+  "saved_state": {
+    "load_endpoint": "POST /load_state",
+    "state_name": "CloudNerd",
+    "files_copied_to_runtime": [
+      "customnerd_logo.png",
+      "openai_prompts.py",
+      "user_env.js",
+      "user_list_search.py",
+      "user_search_apis.py",
+      "clean_query.py",
+      "variables.env"
+    ],
+    "optional_historical": "historical_answer.json",
+    "modules_reloaded_after_load": [
+      "openai_prompts",
+      "clean_query"
+    ],
+    "restores": [
+      "Stack Overflow search bindings in user_search_apis.py (on disk)",
+      "cloud-specific prompts",
+      "user_env.js (search-pubmed label maps to Stack Exchange in UI)"
+    ],
+    "process_local_not_restored_by_client_reconnect": [
+      "update_queues",
+      "controller in-flight state",
+      "cancellation watch registry"
+    ],
+    "client_may_rely_on_after_load_state": [
+      "search_pubmed=true with agent_mode rule|linear runs agentic controller",
+      "PubMed/PMID flags accepted but typically unused in CloudNerd UI"
+    ]
+  },
+  "invalid_inputs": {
+    "invalid_pmids_json": {
+      "pmids": "{broken",
+      "contract_expectation": "4xx",
+      "repo_behavior": "unguarded json.loads on POST"
+    },
+    "invalid_upload": {
+      "search_pdf": false,
+      "files": ["fictional.docx"],
+      "repo_behavior": "files not processed when search_pdf is false"
+    }
+  },
+  "adapter_notes_vs_jake_repo": [
+    "Field name search_pubmed is shared; CloudNerd adapter may map to stack_exchange_search_enabled.",
+    "Jake agent_mode linear ≈ agentic retrieval profile; here linear is wrapper pipeline mode, not retrieval profile mode.",
+    "DietNerd-specific determine_question_validity meal-plan gate does not apply to cloud questions."
+  ],
+  "domain_assumptions": [
+    "Stack Exchange API via saved_states/CloudNerd/user_search_apis.py",
+    "Agentic wrapper orchestrates legacy backend tools in rule/linear modes",
+    "Cloud lexicon boosts retrieval profile keyword matching"
+  ]
+}

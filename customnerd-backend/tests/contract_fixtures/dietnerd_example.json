@@ -1,0 +1,218 @@
+{
+  "nerd_id": "DietNerd",
+  "description": "Fictional offline contract example for PubMed/cascade diet-nutrition wrapper (agentic branch).",
+  "request": {
+    "endpoint": "POST /process_detailed_combined_query",
+    "content_type": "multipart/form-data",
+    "fields": {
+      "user_query": "What does fictional trial FAKE-DIET-001 say about fiber intake for adults?",
+      "search_pubmed": true,
+      "search_pmid": true,
+      "pmids": "[\"99990001\", \"99990002\"]",
+      "search_pdf": false,
+      "question_id": "fixture-q-diet-001",
+      "benchmark_mode": false,
+      "agent_mode": "rule",
+      "files": null
+    }
+  },
+  "session_response": {
+    "status_code": 200,
+    "body_shape": {
+      "session_id": "fictional-uuid-diet-a1b2c3d4"
+    }
+  },
+  "sse_events": {
+    "success_sequence": [
+      {
+        "kind": "progress",
+        "payload_envelope": { "update": "Creating a procedure..." }
+      },
+      {
+        "kind": "progress",
+        "payload_envelope": { "update": "Generating Search Queries..." }
+      },
+      {
+        "kind": "progress",
+        "payload_envelope": { "update": "Collected 3 articles..." }
+      },
+      {
+        "kind": "terminal_answer",
+        "payload_envelope": {
+          "update": {
+            "end_output": "Fictional answer: moderate fiber intake is associated with placeholder outcomes in adults [FAKE-1].",
+            "citations_obj": [
+              {
+                "index": 1,
+                "title": "Fictional PubMed Article on Fiber",
+                "pmid": "99990001",
+                "url": "https://example.invalid/pubmed/99990001"
+              }
+            ],
+            "agent": {
+              "mode": "rule",
+              "stop_reason": "answered",
+              "steps": 6,
+              "search_attempts": 1,
+              "relevant_articles": 3,
+              "retrieval_confidence": "high",
+              "llm_calls": 8,
+              "total_tokens": 1200,
+              "runtime_seconds": 4.5,
+              "decisions": [],
+              "limits": {
+                "max_steps": 12,
+                "max_llm_calls": 60,
+                "max_total_tokens": 200000,
+                "max_seconds": 900,
+                "max_search_attempts": 2,
+                "max_question_chars": 2000,
+                "fast_organize": true,
+                "url_enrich": "auto",
+                "min_abstract_chars": 200
+              }
+            }
+          }
+        },
+        "closes_stream": true
+      }
+    ],
+    "terminal_error_variant_contract": {
+      "kind": "terminal_error",
+      "preceding_progress": {
+        "payload_envelope": {
+          "update": "ERROR: NotFoundError: fictional model failure"
+        },
+        "closes_stream": false
+      },
+      "payload_envelope": {
+        "error": {
+          "type": "model_not_found",
+          "message": "NotFoundError: fictional model failure",
+          "stage": "plan_queries",
+          "session_id": "fictional-uuid-diet-a1b2c3d4"
+        }
+      },
+      "closes_stream": true,
+      "note": "Wrapper emits ERROR progress then structured terminal error; stream closes on error object."
+    },
+    "benchmark_terminal_answer_extras": {
+      "duration_seconds": 12.5,
+      "llm_prompt_tokens": 1200,
+      "llm_completion_tokens": 400,
+      "llm_total_tokens": 1600,
+      "llm_cost_usd_estimate": 0.002,
+      "llm_calls_count": 4,
+      "runtime_seconds": 12.5,
+      "input_tokens": 1200,
+      "output_tokens": 400,
+      "total_tokens": 1600,
+      "estimated_cost_usd": 0.002,
+      "llm_calls": []
+    }
+  },
+  "config": {
+    "agent_mode": {
+      "supported_values": ["off", "rule", "linear"],
+      "resolution": "request agent_mode form field beats AGENT_MODE env; invalid or empty -> off",
+      "source": "agentic.config.resolve_agent_mode"
+    },
+    "retrieval_profile_after_load_state": {
+      "mode": "cascade",
+      "facet_suffix": "[Humans]",
+      "source": "RETRIEVAL_NERD_PROFILES.DietNerd"
+    },
+    "agentic_llm": {
+      "provider_env": "LLM",
+      "chat_model_env": "OPENAI_CHAT_MODEL",
+      "default_chat_model": "gpt-6.1-sol",
+      "small_chat_model_env": "OPENAI_SMALL_CHAT_MODEL"
+    },
+    "retrieval_limits": {
+      "min_articles": 2,
+      "max_queries_p1": 8,
+      "max_queries_p4": 12,
+      "rerank_top_k": 30
+    },
+    "agentic_controller_limits": {
+      "max_steps": 12,
+      "max_llm_calls": 60,
+      "max_total_tokens": 200000,
+      "max_seconds": 900,
+      "max_search_attempts": 2,
+      "max_question_chars": 2000,
+      "source": "agentic.config.AgentConfig.from_env defaults"
+    },
+    "override_precedence": {
+      "request_agent_mode": "beats AGENT_MODE env",
+      "eval_retrieval_profile_mode": "in-memory override legacy|cascade only (no agentic retrieval mode)",
+      "invalid_retrieval_mode": "falls back to legacy via _normalize_retrieval_profile",
+      "invalid_agent_mode": "falls back to off with warning"
+    }
+  },
+  "saved_state": {
+    "load_endpoint": "POST /load_state",
+    "state_name": "DietNerd",
+    "files_copied_to_runtime": [
+      "customnerd_logo.png",
+      "openai_prompts.py",
+      "user_env.js",
+      "user_list_search.py",
+      "user_search_apis.py",
+      "clean_query.py",
+      "variables.env"
+    ],
+    "optional_historical": "historical_answer.json",
+    "optional_variables_env_on_disk": "variables.env is in files_to_copy but may be absent under saved_states/ (merge/skip if missing)",
+    "modules_reloaded_after_load": [
+      "openai_prompts",
+      "clean_query"
+    ],
+    "restores": [
+      "prompts",
+      "search API bindings (files copied; module not auto-reloaded)",
+      "ID fetch module",
+      "query cleaner",
+      "frontend user_env.js",
+      "variables.env (secrets preserved if incoming blank)",
+      "optional chat history file",
+      "active nerd retrieval profile via set_active_nerd_profile"
+    ],
+    "process_local_not_restored_by_client_reconnect": [
+      "update_queues",
+      "in-flight session SSE queues",
+      "_disconnected_sessions",
+      "benchmarking telemetry cancel registry",
+      "_retrieval_profile_override unless set via /eval/retrieval_profile",
+      "AGENT_MODE env (unless changed via /update_env_config)"
+    ],
+    "client_may_rely_on_after_load_state": [
+      "subsequent /process_detailed_combined_query uses copied backend files",
+      "get_retrieval_profile reflects active nerd (cascade for DietNerd)",
+      "agent_mode still selected per request independent of saved state"
+    ]
+  },
+  "invalid_inputs": {
+    "invalid_pmids_json": {
+      "pmids": "not-valid-json",
+      "contract_expectation": "4xx with clear client error",
+      "repo_behavior": "json.loads in handler without try/except -> unhandled exception on POST (500)"
+    },
+    "invalid_upload": {
+      "contract_expectation": "reject or ignore when search_pdf false",
+      "repo_behavior": "files ignored unless search_pdf true and files present"
+    }
+  },
+  "adapter_notes_vs_jake_repo": [
+    "agent_mode is implemented on this branch; Jake fixtures list it as contract-only.",
+    "Terminal structured SSE errors close the stream; Jake repo emits ERROR strings only.",
+    "Wrapper terminal answers include an agent metadata object in rule/linear modes.",
+    "load_state does not importlib.reload(user_search_apis) unlike Jake main branch."
+  ],
+  "domain_assumptions": [
+    "PubMed Entrez search via user_search_apis.collect_articles",
+    "PMID list is JSON array string in form field pmids",
+    "Relevance uses diet-specific prompts in saved_states/DietNerd/openai_prompts.py",
+    "Cascade retrieval with [Humans] facet suffix"
+  ]
+}

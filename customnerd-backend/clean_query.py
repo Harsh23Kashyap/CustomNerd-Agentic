@@ -58,6 +58,22 @@ def _extract_expanded_queries_loose(text: str) -> list:
     return [q for q in out if q and str(q).strip()]
 
 
+def _expanded_queries(data) -> list:
+    """The query strings in a parsed ``expanded_queries`` value.
+
+    A bare string is one query, not an iterable of characters; entries that
+    are not strings are skipped rather than failing the whole list.
+    """
+    if not isinstance(data, dict):
+        return []
+    value = data.get("expanded_queries", [])
+    if isinstance(value, str):
+        value = [value]
+    if not isinstance(value, (list, tuple)):
+        return []
+    return [q.strip() for q in value if isinstance(q, str) and q.strip()]
+
+
 def _parse_expanded_queries(query_list) -> list:
     raw = query_list[0]
     if not isinstance(raw, str):
@@ -70,7 +86,7 @@ def _parse_expanded_queries(query_list) -> list:
             continue
         try:
             data = json.loads(candidate)
-            out = [q.strip() for q in data.get("expanded_queries", []) if q and str(q).strip()]
+            out = _expanded_queries(data)
             if out:
                 return out
         except Exception:
@@ -80,10 +96,9 @@ def _parse_expanded_queries(query_list) -> list:
         import json5
 
         data = json5.loads(stripped)
-        if isinstance(data, dict):
-            out = [q.strip() for q in data.get("expanded_queries", []) if q and str(q).strip()]
-            if out:
-                return out
+        out = _expanded_queries(data)
+        if out:
+            return out
     except Exception:
         pass
 

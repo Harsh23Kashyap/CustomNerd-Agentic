@@ -1675,10 +1675,12 @@ def replace_invalid_values(obj):
         return {key: replace_invalid_values(value) for key, value in obj.items()}
     elif isinstance(obj, list):  # If the object is a list
         return [replace_invalid_values(item) for item in obj]
+    elif isinstance(obj, tuple):
+        return tuple(replace_invalid_values(item) for item in obj)
     elif isinstance(obj, str):  # If it's a string
-        if obj.lower() == "none" or obj == "null" or obj == "NaN" or obj == "nan":
+        if obj.strip().lower() in ("none", "null", "nan"):
             return "Not Detected"
-    elif isinstance(obj, float) and (math.isnan(obj)):  # If it's NaN
+    elif isinstance(obj, float) and not math.isfinite(obj):  # NaN or +/-inf: invalid in strict JSON
         return "Not Detected"
     elif obj is None:  # If it's None
         return "Not Detected"

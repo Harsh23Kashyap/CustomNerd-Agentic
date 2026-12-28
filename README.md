@@ -109,6 +109,7 @@ Custom-Nerd/Nerd-Engine is a modular, configuration-driven research assistant en
 - Multi-source collection per domain
 - Real-time progress via SSE
 - PDF upload (domain-dependent)
+- Citation export: `POST /export_citations` with `{"articles": <citations_obj>, "format": "bibtex"|"ris"}` downloads `citations.bib`/`citations.ris` (deduplicated by DOI/id/title); same conversion as a CLI via `python customnerd-backend/citation_export.py citations.json --format ris`
 - Prompt-managed LLM calls with retry/backoff
 - **Query Cleaning**: Advanced query preprocessing and refinement
 - **Similarity Search**: Find similar questions from chat history using TF-IDF and multiple similarity algorithms

@@ -10,7 +10,7 @@ BACKEND = Path(__file__).resolve().parent.parent / "customnerd-backend"
 
 
 def _clean_text():
-    tree = ast.parse((BACKEND / "helper_functions.py").read_text())
+    tree = ast.parse((BACKEND / "helper_functions.py").read_text(encoding="utf-8"))
     fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "clean_text")
     ns = {"re": re, "html": html, "json": json}
     exec(compile(ast.Module(body=[fn], type_ignores=[]), "helper_functions.py", "exec"), ns)

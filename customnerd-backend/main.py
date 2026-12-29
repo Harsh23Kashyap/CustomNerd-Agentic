@@ -1660,6 +1660,30 @@ async def delete_state(state_name: str = Form(...)):
         logging.error(f"Error deleting state '{state_name}': {str(e)}", exc_info=True)
         raise HTTPException(status_code=500, detail=f"Failed to delete state: {str(e)}")
 
+class CitationExportRequest(BaseModel):
+    articles: List[Dict[str, Any]] = []
+    format: str = "bibtex"
+
+
+@app.post("/export_citations")
+async def export_citations(request: CitationExportRequest):
+    """Download answer citations (citations_obj articles) as BibTeX or RIS."""
+    from citation_export import articles_to_bibtex, articles_to_ris
+    fmt = (request.format or "bibtex").strip().lower()
+    if fmt in ("bibtex", "bib"):
+        text, filename = articles_to_bibtex(request.articles), "citations.bib"
+    elif fmt == "ris":
+        text, filename = articles_to_ris(request.articles), "citations.ris"
+    else:
+        raise HTTPException(status_code=400,
+                            detail="format must be 'bibtex' or 'ris'")
+    return Response(
+        content=text,
+        media_type="text/plain; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
 @app.post("/clear_chat_history")
 async def clear_chat_history():
     try:

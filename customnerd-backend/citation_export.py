@@ -25,39 +25,79 @@ import re
 import sys
 import unicodedata
 
-_SKIP_TITLES = {"", "not found", "not detected", "none", "null"}
+# Whole-field missing-value markers. ``replace_invalid_values`` stamps
+# "Not Detected" into any absent field, so it can arrive in title, authors,
+# journal, date, doi, url, abstract or id; such fields are omitted from the
+# export, never exported literally. Only a whole-field marker is dropped, so
+# real text merely containing the phrase (an abstract, say) survives.
+_MISSING_VALUES = {"", "not found", "not detected", "none", "null"}
 
 
 def _clean(value) -> str:
     if value is None:
         return ""
     text = re.sub(r"\s+", " ", str(value)).strip()
-    return "" if text.lower() in _SKIP_TITLES else text
+    marker = text.strip(" .;:[]()").lower()
+    return "" if marker in _MISSING_VALUES else text
+
+
+_NAME_SUFFIXES = {"jr", "jr.", "sr", "sr.", "ii", "iii", "iv", "phd", "md"}
+
+
+def _is_surname_part(part: str) -> bool:
+    tokens = [t for t in part.split() if t.lower() not in _NAME_SUFFIXES]
+    return len(tokens) == 1
+
+
+def _split_author_chunk(chunk: str) -> list:
+    parts = [p for p in (_clean(p) for p in chunk.split(",")) if p]
+    if len(parts) <= 1:
+        return parts
+    # "Surname, Given" pairs stay one author each: "Smith, Jane, Doe, John"
+    # or "Smith, Jane Marie, Doe, John Paul". A comma-separated string of
+    # full names (how _flatten_authors joins the author list into
+    # author_name: "Jane Smith, John Doe") has a multi-word first part, so
+    # each comma-separated part is its own author.
+    if len(parts) % 2 == 0 and all(_is_surname_part(p) for p in parts[::2]):
+        return [f"{parts[i]}, {parts[i + 1]}"
+                for i in range(0, len(parts), 2)]
+    return parts
+
+
+def _split_authors(raw) -> list:
+    names = []
+    for chunk in re.split(r";|\s+and\s+", str(raw)):
+        names.extend(_split_author_chunk(chunk))
+    return names
 
 
 def _authors(article: dict) -> list:
-    raw = article.get("authors") or article.get("author_name") or article.get("author")
-    if not raw:
-        return []
-    if isinstance(raw, dict):
-        raw = [raw]
-    if isinstance(raw, list):
-        names = []
-        for item in raw:
-            if isinstance(item, dict):
-                name = next((_clean(item.get(k)) for k in
-                             ("name", "full_name", "fullname", "author")
-                             if _clean(item.get(k))), "")
-                if not name and (item.get("family") or item.get("given")):
-                    name = ", ".join(filter(None, [_clean(item.get("family")),
-                                                    _clean(item.get("given"))]))
-            else:
-                name = _clean(item)
-            if name:
-                names.append(name)
-        return names
-    # "Smith, Jane; Doe, John" or "Smith, Jane and Doe, John"
-    return [n.strip() for n in re.split(r";|\s+and\s+", str(raw)) if n.strip()]
+    for key in ("authors", "author_name", "author"):
+        raw = article.get(key)
+        if not raw:
+            continue
+        if isinstance(raw, dict):
+            raw = [raw]
+        if not isinstance(raw, list):
+            names = _split_authors(raw)
+        else:
+            names = []
+            for item in raw:
+                if isinstance(item, dict):
+                    name = next((_clean(item.get(k)) for k in
+                                 ("name", "full_name", "fullname", "author")
+                                 if _clean(item.get(k))), "")
+                    if not name and (item.get("family") or item.get("given")):
+                        name = ", ".join(
+                            filter(None, [_clean(item.get("family")),
+                                          _clean(item.get("given"))]))
+                else:
+                    name = item
+                if name:
+                    names.extend(_split_authors(name))
+        if names:
+            return names
+    return []
 
 
 def _doi(article: dict) -> str:
@@ -84,12 +124,13 @@ def _normalise(article) -> dict | None:
     return {
         "title": title,
         "authors": _authors(article),
-        "journal": _clean(article.get("journal") or article.get("source")),
+        "journal": _clean(article.get("journal")) or _clean(article.get("source")),
         "year": _year(article),
         "doi": doi,
         "url": _clean(article.get("url")),
         "abstract": _clean(article.get("abstract")),
-        "id": _clean(article.get("id") or article.get("PMID") or article.get("pmid")),
+        "id": (_clean(article.get("id")) or _clean(article.get("PMID"))
+               or _clean(article.get("pmid"))),
     }
 
 

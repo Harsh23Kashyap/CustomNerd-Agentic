@@ -64,3 +64,44 @@ def test_export_endpoint_is_wired_in_main():
     src = (BACKEND / "main.py").read_text()
     assert '@app.post("/export_citations")' in src
     assert "articles_to_bibtex" in src and "articles_to_ris" in src
+
+
+def test_comma_separated_author_string_is_split():
+    # _flatten_authors joins the author list with ", ", so author_name
+    # arrives as one comma-separated string of full names.
+    article = {"title": "Sleep and Memory", "date": "2024",
+               "author_name": "Jane Smith, John Doe, Ada Lovelace"}
+    bib = articles_to_bibtex([article])
+    assert "author = {Jane Smith and John Doe and Ada Lovelace}" in bib
+    ris = articles_to_ris([article])
+    assert ris.count("AU  - ") == 3
+    assert "AU  - Jane Smith" in ris
+    assert "AU  - John Doe" in ris
+    assert "AU  - Ada Lovelace" in ris
+    # Surname, Given pairs (semicolon- or comma-joined) stay one author each.
+    paired = dict(article, author_name="Smith, Jane, Doe, John")
+    assert "author = {Smith, Jane and Doe, John}" in articles_to_bibtex([paired])
+    assert articles_to_ris([paired]).count("AU  - ") == 2
+
+
+def test_not_detected_fields_are_omitted():
+    # replace_invalid_values stamps "Not Detected" into any missing field.
+    article = {"title": "Sleep and Memory", "author_name": "Not Detected",
+               "journal": "Not Detected", "date": "Not Detected",
+               "doi": "Not Detected", "url": "Not Detected",
+               "abstract": "Not Detected", "id": "Not Detected"}
+    for out in (articles_to_bibtex([article]), articles_to_ris([article])):
+        assert "Not Detected" not in out
+        assert "Sleep and Memory" in out
+    bib = articles_to_bibtex([article])
+    for field in ("author", "journal", "year", "doi", "url", "abstract", "note"):
+        assert f"{field} =" not in bib
+    ris = articles_to_ris([article])
+    for tag in ("AU", "JO", "PY", "DO", "UR", "AB", "AN"):
+        assert f"{tag}  - " not in ris
+    # A "Not Detected" author among real ones drops out; the rest stay.
+    mixed = dict(article, author_name="Jane Smith, Not Detected, John Doe",
+                 journal="J Sleep")
+    assert "author = {Jane Smith and John Doe}" in articles_to_bibtex([mixed])
+    assert "Not Detected" not in articles_to_ris([mixed])
+    assert "journal = {J Sleep}" in articles_to_bibtex([mixed])

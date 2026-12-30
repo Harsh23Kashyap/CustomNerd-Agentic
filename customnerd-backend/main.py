@@ -2237,6 +2237,24 @@ async def test_api_key(provider: str, body: ApiKeyTestRequest):
     return {"ok": False, "message": f"Unknown provider '{provider}'."}
 
 
+@app.post("/audit_citations")
+async def audit_citations_endpoint(payload: dict):
+    """Audit inline [n] citation markers against the citation list.
+
+    Body: {"answer": str, "citations_obj": [...]} (``end_output`` is
+    accepted instead of ``answer``). Reports markers with no matching
+    citation, listed citations never cited, duplicates (same DOI/URL)
+    and citations without any link. Stateless.
+    """
+    from citation_audit import audit_citations
+
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="JSON object body required")
+    answer = payload.get("answer") or payload.get("end_output") or ""
+    return audit_citations(answer, payload.get("citations_obj") or [])
+
+
+
 if __name__ == "__main__":
     import uvicorn
     uvicorn.run(app, host="0.0.0.0", port=8000)

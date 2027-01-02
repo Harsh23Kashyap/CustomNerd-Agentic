@@ -82,3 +82,17 @@ def test_reference_list_markers_do_not_count_as_inline_citations():
     report = audit_citations(REAL_ANSWER, cites)
     assert report["uncited"] == [3], report
     assert report["missing"] == [], report
+
+COLON_ANSWER = (
+    "Panels produced 3% of global electricity in 2023 [1].\n\n"
+    "References:\n\n"
+    "[1] IEA. Renewables 2024. 2024.\n"
+    "[2] Other paper. 2024.\n\n"
+    "**Disclaimer:** This response is for informational purposes only and is not a substitute for professional medical advice. Always consult with a qualified healthcare provider before making any decisions regarding your health.\n"
+)
+
+
+def test_colon_references_heading_markers_are_not_inline_citations():
+    cites = [{"title": "Renewables 2024", "doi": "10.1/a"}, {"title": "Other paper", "doi": "10.1/b"}]
+    report = audit_citations(COLON_ANSWER, cites)
+    assert report["uncited"] == [2], report

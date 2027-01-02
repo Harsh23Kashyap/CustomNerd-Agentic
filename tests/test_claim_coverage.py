@@ -27,3 +27,24 @@ def test_empty_answer():
 def test_markers_collected():
     r = claim_coverage("A holds [1, 3-5]. B holds too [2].")
     assert r["citation_markers"] == [1,2,3,4,5]
+
+
+REAL_ANSWER = """Solar panels produced 3% of global electricity in 2023 [1].
+
+The cost of panels fell 90% since 2010 [2].
+
+## References
+
+[1] IEA. Renewables 2024. 2024.
+
+**Disclaimer:** CustomNerd is an exploratory tool for informational purposes.
+"""
+
+
+def test_references_and_disclaimer_are_not_counted_as_claims():
+    report = claim_coverage(REAL_ANSWER)
+    texts = [c["text"] for c in report["uncited_claims"]]
+    assert not any("IEA" in t for t in texts), texts
+    assert not any("exploratory tool" in t for t in texts), texts
+    assert report["claim_sentences"] == 2, report
+    assert report["coverage"] == 1.0, report

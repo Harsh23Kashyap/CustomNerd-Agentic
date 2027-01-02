@@ -22,6 +22,28 @@ _COMPARATIVE = re.compile(
     r"increas\w+|decreas\w+|reduc\w+|improv\w+|outperform\w+)\b", re.I)
 
 
+_REF_HEADER = re.compile(r"(?im)^(#{1,6}\s*)?references\s*:?[\t ]*$")
+_DISCLAIMER = re.compile(r"(?im)^\s*(\*\*)?disclaimer(\*\*)?\s*:?[\t ]*")
+
+
+def answer_body(text: Any) -> str:
+    """The answer prose only.
+
+    A real answer ends with a numbered References list and a Disclaimer.
+    Reference entries and disclaimer sentences are not claims about the
+    world, so counting them skews coverage; the body stops at the
+    References heading (or the disclaimer when there is no heading).
+    """
+    text = str(text or "")
+    m = _DISCLAIMER.search(text)
+    if m:
+        text = text[: m.start()]
+    h = _REF_HEADER.search(text)
+    if h:
+        text = text[: h.start()]
+    return text
+
+
 def split_sentences(text: str) -> list[str]:
     lines = [ln for ln in (text or "").splitlines() if not ln.strip().startswith("#")]
     text = re.sub(r"\s+", " ", " ".join(lines)).strip()
@@ -58,7 +80,7 @@ def _is_claim(sentence: str) -> bool:
 
 
 def claim_coverage(answer: Any) -> dict:
-    sentences = split_sentences(str(answer or ""))
+    sentences = split_sentences(answer_body(answer))
     claims, uncited, markers = [], [], set()
     for sentence in sentences:
         found = _markers(sentence)

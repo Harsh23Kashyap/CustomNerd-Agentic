@@ -2237,6 +2237,27 @@ async def test_api_key(provider: str, body: ApiKeyTestRequest):
     return {"ok": False, "message": f"Unknown provider '{provider}'."}
 
 
+class AnswerReportRequest(BaseModel):
+    question: str = ""
+    result: Dict[str, Any] = {}
+
+
+@app.post("/export_answer_report")
+async def export_answer_report(body: AnswerReportRequest):
+    """Download one answer result as a Markdown report.
+
+    Body: {"question": str, "result": <result_object>}. Complements
+    the BibTeX/RIS citation export with a human-readable document.
+    """
+    from answer_report import answer_to_markdown
+
+    return Response(
+        content=answer_to_markdown(body.question, body.result),
+        media_type="text/markdown",
+        headers={"Content-Disposition": 'attachment; filename="answer-report.md"'},
+    )
+
+
 if __name__ == "__main__":
     import uvicorn
     uvicorn.run(app, host="0.0.0.0", port=8000)

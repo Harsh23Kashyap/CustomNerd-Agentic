@@ -48,3 +48,17 @@ def test_references_and_disclaimer_are_not_counted_as_claims():
     assert not any("exploratory tool" in t for t in texts), texts
     assert report["claim_sentences"] == 2, report
     assert report["coverage"] == 1.0, report
+
+COLON_ANSWER = (
+    "Panels produced 3% of global electricity in 2023 [1].\n\n"
+    "References:\n\n"
+    "[1] IEA. Renewables 2024. 2024.\n\n"
+    "**Disclaimer:** This response is for informational purposes only and is not a substitute for professional medical advice. Always consult with a qualified healthcare provider before making any decisions regarding your health.\n"
+)
+
+
+def test_colon_references_and_real_disclaimer_are_not_claims():
+    report = claim_coverage(COLON_ANSWER)
+    assert report["claim_sentences"] == 1, report
+    texts = [c["text"] for c in report["uncited_claims"]]
+    assert not any("IEA" in t or "informational purposes" in t for t in texts), texts

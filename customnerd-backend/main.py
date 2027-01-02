@@ -2237,8 +2237,20 @@ async def test_api_key(provider: str, body: ApiKeyTestRequest):
     return {"ok": False, "message": f"Unknown provider '{provider}'."}
 
 
+@app.post("/claim_coverage")
+async def claim_coverage_endpoint(payload: dict):
+    """Report claim-like sentences that carry no citation marker.
+
+    Body: {"answer": str} (``end_output`` accepted instead). Returns
+    claim/cited counts, coverage, markers seen, and the uncited claim
+    sentences with reasons (number/comparative/assertion). Stateless.
+    """
+    from claim_coverage import claim_coverage
+
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="JSON object body required")
+    return claim_coverage(payload.get("answer") or payload.get("end_output") or "")
+
 if __name__ == "__main__":
     import uvicorn
     uvicorn.run(app, host="0.0.0.0", port=8000)
-   
-   

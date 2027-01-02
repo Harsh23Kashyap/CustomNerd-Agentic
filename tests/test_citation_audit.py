@@ -57,3 +57,28 @@ def test_endpoint_wiring_in_main():
     src = open(main, encoding="utf-8").read()
     assert "/audit_citations" in src
     assert "citation_audit" in src
+
+
+REAL_ANSWER = """Solar panels convert light into electricity [1].
+
+Wind turbines convert wind into electricity [2].
+
+## References
+
+[1] IEA. Renewables 2024. 2024.
+[2] IRENA. Wind report. 2024.
+[3] Some other paper. 2024.
+
+**Disclaimer:** CustomNerd is an exploratory tool.
+"""
+
+
+def test_reference_list_markers_do_not_count_as_inline_citations():
+    cites = [
+        {"title": "Renewables 2024", "doi": "10.1/a"},
+        {"title": "Wind report", "doi": "10.1/b"},
+        {"title": "Some other paper", "doi": "10.1/c"},
+    ]
+    report = audit_citations(REAL_ANSWER, cites)
+    assert report["uncited"] == [3], report
+    assert report["missing"] == [], report

@@ -15,6 +15,26 @@ from typing import Any, Iterable
 
 _SKIP = {"", "not found", "not detected", "none", "null"}
 _MARKER = re.compile(r"\[([0-9][0-9,\s\-–]*)\]")
+_REF_HEADER = re.compile(r"(?im)^(#{1,6}\s*)?references\s*:?[\t ]*$")
+_DISCLAIMER = re.compile(r"(?im)^\s*(\*\*)?disclaimer(\*\*)?\s*:?[\t ]*")
+
+
+def answer_body(text: Any) -> str:
+    """The answer prose only.
+
+    A real answer ends with a numbered References list and a Disclaimer.
+    Every "[1]" in that list would otherwise read as an inline citation and
+    make every listed source look cited, so the body stops at the
+    References heading (or the disclaimer when there is no heading).
+    """
+    text = str(text or "")
+    m = _DISCLAIMER.search(text)
+    if m:
+        text = text[: m.start()]
+    h = _REF_HEADER.search(text)
+    if h:
+        text = text[: h.start()]
+    return text
 
 
 def _clean(value: Any) -> str:
@@ -32,7 +52,7 @@ def _citations(raw: Any) -> list[dict]:
 
 def referenced_markers(answer: Any) -> list[int]:
     found: set[int] = set()
-    for group in _MARKER.findall(_clean(answer)):
+    for group in _MARKER.findall(_clean(answer_body(answer))):
         for part in group.split(","):
             part = part.strip().replace("–", "-")
             if not part:

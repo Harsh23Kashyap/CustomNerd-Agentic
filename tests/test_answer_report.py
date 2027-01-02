@@ -59,3 +59,27 @@ def test_endpoint_wiring_in_main():
     src = open(main, encoding="utf-8").read()
     assert "/export_answer_report" in src
     assert "answer_report" in src
+
+
+REAL_ANSWER = """Solar panels convert light into electricity.
+
+Solar panels produced 3% of global electricity in 2023 [1].
+
+## References
+
+[1] IEA. Renewables 2024. 2024.
+
+**Disclaimer:** CustomNerd is an exploratory tool. Always consult a qualified professional.
+"""
+
+
+def test_real_format_answer_exports_references_once_and_keeps_disclaimer():
+    result = {"end_output": REAL_ANSWER, "citations_obj": [
+        {"title": "Renewables 2024", "authors": "IEA", "date": "2024"},
+    ]}
+    md = answer_to_markdown("How much electricity do solar panels make?", result)
+    assert md.count("## References") == 1
+    assert md.count("Renewables 2024") == 1
+    assert md.count("**Disclaimer:**") == 1
+    assert md.index("## References") < md.index("**Disclaimer:**")
+    assert "produced 3% of global electricity" in md

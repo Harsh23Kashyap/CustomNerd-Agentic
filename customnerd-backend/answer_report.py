@@ -9,9 +9,35 @@ question + answer + numbered references document.
 
 from __future__ import annotations
 
+import re
 from typing import Any, List
 
 _SKIP = {"", "not found", "not detected", "none", "null"}
+
+
+_REF_HEADER = re.compile(r"(?im)^(#{1,6}\s*)?references\s*:?[\t ]*$")
+_DISCLAIMER = re.compile(r"(?im)^\s*(\*\*)?disclaimer(\*\*)?\s*:?[\t ]*")
+
+
+def split_answer(text: Any) -> tuple:
+    """Split a final answer into (body, references block, disclaimer).
+
+    A real answer ends with a numbered References list and a Disclaimer
+    line. Both belong to the answer, not to the prose: exporting them
+    twice, or counting them as content, is what this split prevents.
+    """
+    text = str(text or "")
+    disclaimer = ""
+    m = _DISCLAIMER.search(text)
+    if m:
+        disclaimer = text[m.start():].strip()
+        text = text[: m.start()].rstrip()
+    refs = ""
+    h = _REF_HEADER.search(text)
+    if h:
+        refs = text[h.end():].strip()
+        text = text[: h.start()].rstrip()
+    return text, refs, disclaimer
 
 
 def _clean(value: Any) -> str:
@@ -60,14 +86,20 @@ def answer_to_markdown(question: str, result: Any) -> str:
     title = _clean(question) or "Untitled question"
     blocks = [f"# {title}"]
     answer = _clean(result.get("end_output") or result.get("final_output"))
-    if answer:
-        blocks.append(answer)
+    body, refs, disclaimer = split_answer(answer)
+    if body:
+        blocks.append(body)
     cites = _citations(result)
-    if cites:
+    if refs:
+        blocks.append("## References")
+        blocks.append(refs)
+    elif cites:
         blocks.append("## References")
         blocks.append(
             "\n".join(_ref_line(i, c) for i, c in enumerate(cites, 1))
         )
+    if disclaimer:
+        blocks.append(disclaimer)
     meta = []
     if result.get("duration_seconds") is not None:
         meta.append(f"{result['duration_seconds']}s")
